@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadScope</key><string>System</string>
+  <key>PayloadIdentifier</key><string>com.keybridge.example</string>
+  <key>PayloadUUID</key><string>B0DFB565-4623-43CD-9229-C16190B4A627</string>
+  <key>PayloadDisplayName</key><string>KeyBridge 配置示例（请替换示例域名）</string>
+  <key>PayloadContent</key><array><dict>
+    <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>com.keybridge.example.preferences</string>
+    <key>PayloadUUID</key><string>B2155EAF-3620-4842-8CB7-3C490CDA2A65</string>
+    <key>PayloadContent</key><dict><key>com.keybridge.client</key><dict>
+      <key>Forced</key><array><dict><key>mcx_preference_settings</key><dict>
+        <key>adDomain</key><string>ad.example.test</string>
+        <key>kerberosRealm</key><string>AD.EXAMPLE.TEST</string>
+        <key>kdcOverrides</key><array/>
+        <key>ldapsHost</key><string>dc1.ad.example.test</string>
+        <key>ldapsPort</key><integer>636</integer>
+        <key>passwordExpiryWarningDays</key><array><integer>14</integer><integer>7</integer><integer>3</integer></array>
+        <key>ticketRenewThreshold</key><integer>1800</integer>
+        <key>networkTimeout</key><integer>5</integer>
+        <key>allowManualSync</key><false/>
+      </dict></dict></array>
+    </dict></dict>
+  </dict></array>
+</dict></plist>
