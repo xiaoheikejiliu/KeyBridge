@@ -1,27 +1,120 @@
-# macOS 自研 XCreds 身份同步客户端（PRD & Archify 架构可视化）
+# KeyBridge
 
-> 面向企业内网本地 Active Directory（无云 IdP）环境的 macOS 退域身份同步、登录窗拦截与密码/钥匙串/FileVault 协同治理方案。
+> 面向纯内网 Active Directory 环境的 macOS 免加域身份认证与密码同步客户端。
 
-## 仓库内容
+**KeyBridge** 旨在取代 macOS 传统的 Active Directory 绑定（AD Bind）与移动账号（Mobile Account）模式。它通过将终端纳管为标准本地账号，结合原生 Kerberos/LDAPS 协议、菜单栏代理、特权守护进程以及 `Authorization Plugin` 登录拦截机制，在不依赖任何云端 IdP（如 Entra ID、Okta）的纯内网环境中，实现 **AD 域密码、macOS 本地登录密码、登录钥匙串（Login Keychain）与 FileVault 加密卷密码** 的全链路同步。
 
-| 文件路径 | 说明 |
+---
+
+## 为什么需要 KeyBridge？
+
+在企业内网本地 AD 架构下，传统 macOS 加域模式长期面临以下痛点：
+
+- **Windows 改密后 macOS 不同步**：员工在 Windows 终端或自助平台修改域密码后，macOS 本地密码、钥匙串与 FileVault 令牌失步，导致反复弹窗或登录失败。
+- **域密码到期无感知**：缺乏原生的域密码剩余天数提醒，员工密码过期后无法在 macOS 端及时自助修改。
+- **大版本升级风险高**：macOS OTA 更新易导致 AD 缓存异常、SecureToken 丢失或登录链路损坏。
+- **离网办公体验差**：移动账号缓存凭据在离线与内网切换时极易出现钥匙串解锁冲突。
+
+KeyBridge 采用 **“无损退域 + 标准本地账号 + 轻量身份同步”** 架构，从根源上消除对原生 AD 绑定的依赖。
+
+---
+
+## 核心特性
+
+- **存量设备无损退域迁移**：安全解除 AD 绑定，将现有 AD 移动账号转为标准本地账号，完整保留原有 UID、主目录数据与 FileVault SecureToken。
+- **原生 Kerberos 票据与到期提醒**：基于 DNS SRV 自动发现内网 KDC，维护 TGT 获取与后台续期；通过 LDAPS（636）+ SASL 轮询域密码到期策略，按阈值触发菜单栏状态变更与系统通知。
+- **登录窗口（LoginWindow）拦截同步**：通过 `KeyBridgeAuth.bundle`（`Authorization Plugin`）接管登录认证，员工在 Windows 改密后，可直接在 macOS 登录窗口输入新域密码并完成本地账号、登录钥匙串与 FileVault 三端同步。
+- **JIT 本地账号动态创建**：新设备或公用 Mac 首次通过 AD 认证登录时，自动创建本地标准账号、初始化主目录，并依据 AD 安全组映射管理员/标准用户权限。
+- **AuthDB 升级自愈看门狗**：系统级 `KeyBridgeDaemon` 持续校验 `/var/db/auth.db` 中 `system.login.console` 机制链与插件代码签名，macOS 更新覆盖配置后自动快照备份并原子恢复。
+- **离线容灾与管理员逃生通道**：网络探测与严格超时控制（≤ 5s），断网或域控不可达时无缝降级本地登录，并保留受控管理员绕过机制，杜绝系统锁死。
+- **MDM 策略热加载与脱敏审计**：原生读取 `.mobileconfig`（Managed Preferences），所有认证与同步事件经 Apple Unified Logging 结构化脱敏记录，并回传健康状态至 MDM。
+
+---
+
+## 系统与环境要求
+
+| 维度 | 要求 |
 |---|---|
-| [`xcreds-prd.html`](./xcreds-prd.html) | **单文件零依赖交互式 PRD（Archify "The Evidence Console" 规范）**。在任意现代浏览器中直接双击打开，支持 Dark Console / Light Mode / Blueprint 三主题切换、12 模块检索过滤、交互式系统架构图（18 节点 / 5 信任域 / Semantic Passport / 上下游可达性追踪 / SVG 导出）、3 场景图文联动数据流程图与可持久化 Go/No-Go 验收清单。 |
-| [`docs/PRD.md`](./docs/PRD.md) | 完整 Markdown 版产品需求文档，便于在 GitHub 网页端直接阅读、评审与版本 Diff。 |
+| **操作系统** | macOS 13 (Ventura) – macOS 27+（支持 Apple Silicon 与 Intel） |
+| **目录服务** | 纯内网本地 Active Directory（无需云端 IdP） |
+| **内网端口** | DNS SRV（53）、Kerberos KDC（TCP/UDP 88）、`kpasswd`（TCP/UDP 464）、LDAPS（TCP 636，强制校验企业根证书） |
+| **管理平台** | 企业 MDM（如 ManageEngine Endpoint Central / Apple Business Manager），用于下发 `.mobileconfig`、PPPC 策略及 `.pkg` 安装包 |
 
-## 核心设计摘要
+---
 
-1. **痛点根治**：彻底告别 macOS 传统 AD 绑定与移动账号（Mobile Account）引发的“Windows 改密后 macOS 登录密码不同步、到期无提醒、登录钥匙串死锁、FileVault 令牌失配”问题。
-2. **推荐落地路线**：先执行退域并将现有 AD 移动账号无损转为标准本地账号（保留 UID、主目录数据与 SecureToken），通过 MDM `.mobileconfig` 下发域控与策略参数，再分三期交付自研客户端：
-   - **一期（MVP）**：`LaunchAgent` 菜单栏代理 + `LaunchDaemon` 特权守护 + Kerberos/LDAPS 密码过期提醒与手动同步 + 退域迁移引擎。
-   - **二期（核心）**：`Authorization Plugin` 接管 `LoginWindow` + Windows 改密后登录即同步 + JIT 本地账号动态创建 + Login Keychain & FileVault/SecureToken 协同更新 + AuthDB 系统升级自愈。
-   - **三期（增强）**：离线兜底与本地紧急逃生通道 + Unified Log 审计上报与 MDM 状态回传。
-3. **可视化规范**：系统架构图与数据流程图均按 [`tt-a1i/archify`](https://github.com/tt-a1i/archify) 设计规范构建（固定 7 色语义词汇、Mono-forward 排版、Semantic Passport、Upstream/Downstream 追踪与步进图文联动）。
+## 架构概览
 
-## 本地预览
+KeyBridge 严格遵循最小权限原则，划分为用户态、特权守护态与登录认证层：
 
-```bash
-git clone https://github.com/xiaoheikejiliu/macos-xcreds.git
-cd macos-xcreds
-open xcreds-prd.html
+```text
+[ LoginWindow / KeyBridgeAuth.bundle ] ──┐
+                                         ├──▶ [ Mach XPC (TeamID + AuditToken 校验) ]
+[ MenuBar UI / KeyBridgeAgent        ] ──┘                    │
+                                                              ▼
+                                                [ KeyBridgeDaemon (root) ]
+                                                 ├── GSS / Kerberos ──▶ 内网 AD (KDC 88/464, LDAPS 636)
+                                                 ├── OpenDirectory  ──▶ 本地账号 / JIT 建号
+                                                 ├── Security.fw    ──▶ login.keychain-db 重加密
+                                                 ├── APFS / Token   ──▶ FileVault SecureToken 刷新
+                                                 └── AuthDB Watchdog──▶ /var/db/auth.db 完整性自愈
 ```
+
+- **交互式架构图与数据流程图（Archify 规范）**：本地浏览器直接打开 [`docs/keybridge-prd.html`](./docs/keybridge-prd.html)（支持 Dark / Light / Blueprint 主题切换、Semantic Passport 节点详情、Upstream/Downstream 可达性追踪及 3 场景图文联动步进演练）。
+- **完整产品需求文档（Markdown）**：查阅 [`docs/PRD.md`](./docs/PRD.md)。
+
+---
+
+## 开发路线图（Roadmap）
+
+### Phase 1 · MVP（退域治理与菜单栏同步）
+- [ ] `M01` 存量 AD 移动账号无损转标准本地账号迁移工具（保留 UID / Home / SecureToken）
+- [ ] `M02` MDM `.mobileconfig` 策略解析与热加载器
+- [ ] `M03` 基于 `GSS.framework` 的 Kerberos TGT 申请、自动续期与 `kpasswd` 改密引擎
+- [ ] `M04` LDAPS（636）+ SASL 域密码到期巡检与阶梯通知
+- [ ] `M05` `KeyBridgeAgent`（LaunchAgent）菜单栏状态展示与自助改密窗口
+- [ ] `M06` `KeyBridgeDaemon`（LaunchDaemon）与双向代码签名校验的 Mach XPC 服务
+
+### Phase 2 · 核心能力（登录窗拦截与系统自愈）
+- [ ] `M07` `KeyBridgeAuth.bundle`（`Authorization Plugin`）接管 `system.login.console`
+- [ ] `M08` 首次登录 JIT 本地账号动态创建与 AD 安全组权限映射
+- [ ] `M09` OpenDirectory + Login Keychain + FileVault/SecureToken 三端原子协同同步
+- [ ] `M10` `AuthDB` 完整性巡检与 macOS OTA 升级自动自愈看门狗
+
+### Phase 3 · 高可用与可观测性
+- [ ] `M11` `NWPathMonitor` 离线无感降级（≤ 5s 超时保护）与管理员本地紧急逃生通道
+- [ ] `M12` Apple Unified Logging 脱敏审计与 MDM 终端同步健康度回传
+
+---
+
+## 仓库目录规划
+
+```text
+.
+├── README.md
+├── docs/
+│   ├── PRD.md                    # 产品需求规格说明（Markdown）
+│   └── keybridge-prd.html        # 交互式 PRD、Archify 系统架构图与数据流程图
+├── Sources/                      # （规划中）Swift 工程源码
+│   ├── KeyBridgeAgent/           # 菜单栏 LaunchAgent
+│   ├── KeyBridgeDaemon/          # 特权 LaunchDaemon & XPC 服务
+│   ├── KeyBridgeAuthPlugin/      # LoginWindow Authorization Plugin (.bundle)
+│   ├── KeyBridgeMigrator/        # 退域与移动账号无损迁移 CLI
+│   └── KeyBridgeShared/          # 公共协议、Kerberos/LDAPS/MDM 模块
+├── Profiles/                     # （规划中）MDM .mobileconfig 配置与 PPPC 模板
+└── Packaging/                    # （规划中）Launchd plist、签名与 .pkg 打包脚本
+```
+
+---
+
+## 安全原则
+
+1. **零明文落盘**：密码仅短暂驻留于受保护内存缓冲区，操作完毕立即覆写清零，严禁写入日志、plist、环境变量或命令行参数。
+2. **双向 XPC 签名鉴权**：`KeyBridgeDaemon` 强制校验对端 `audit_token_t`、Apple 开发者签名与企业 TeamID，拒绝任何未授权进程调用。
+3. **强制加密传输**：禁用明文 LDAP（389），所有目录通信强制使用 LDAPS（636）证书校验或 Kerberos GSSAPI 加密通道。
+4. **防登录死锁底线**：认证插件内置严格超时看门狗与本地逃生通道，任何网络或服务异常均自动回退本地密码验证。
+
+---
+
+## 设计参考
+
+本项目在产品场景与交互定位上参考了 **XCreds**、**NoMAD** 及 Apple 官方企业部署指南（Platform SSO / Kerberos SSO）的行业实践，整体系统架构、模块实现与安全边界均针对纯内网本地 AD 场景独立设计与研发。
