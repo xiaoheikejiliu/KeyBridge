@@ -63,7 +63,8 @@ final class ConfigTests: XCTestCase {
     }
 
     func testExampleProfileMatchesParser() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let moduleDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let root = moduleDir.appendingPathComponent("../../..").standardizedFileURL
         typealias Dict = [String: Any]
         let url = root.appendingPathComponent("Profiles/com.keybridge.client.example.mobileconfig")
         let profile = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? Dict)
