@@ -1,0 +1,47 @@
+name: KeyBridge
+options:
+  deploymentTarget:
+    macOS: '13.0'
+packages:
+  KeyBridge:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    DEVELOPMENT_TEAM: HX9QCZ9RCK
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    GENERATE_INFOPLIST_FILE: YES
+    ENABLE_HARDENED_RUNTIME: YES
+targetTemplates:
+  KeyBridgeProduct:
+    platform: macOS
+    dependencies:
+      - package: KeyBridge
+        product: KeyBridgeShared
+    scheme: {}
+targets:
+  KeyBridgeAgent:
+    templates: [KeyBridgeProduct]
+    type: application
+    sources: [Sources/KeyBridgeAgent]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.agent
+        INFOPLIST_KEY_LSUIElement: YES
+  KeyBridgeDaemon:
+    templates: [KeyBridgeProduct]
+    type: tool
+    sources: [Sources/KeyBridgeDaemon]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.daemon
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+  KeyBridgeMigrator:
+    templates: [KeyBridgeProduct]
+    type: tool
+    sources: [Sources/KeyBridgeMigrator]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.migrator
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
