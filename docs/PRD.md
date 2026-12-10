@@ -5,7 +5,7 @@
 - **适用平台**：macOS 13 (Ventura) – macOS 27+（Apple Silicon / Intel）
 - **适用环境**：纯内网本地 Active Directory（无云 IdP），配合企业 MDM（如 ManageEngine Endpoint Central / ABM）进行统一分发与策略管控
 - **交互式可视化文档**：[`docs/keybridge-prd.html`](./keybridge-prd.html)（含 Archify 交互式架构图与数据流程图）
-- **设计参考**：产品功能场景参考 XCreds、NoMAD 与 Apple 企业部署实践，架构与代码完全独立自研。
+- **设计参考**：本项目在产品场景与交互定位上参考了 Apple 官方企业部署指南（Platform SSO / Kerberos SSO）的行业实践，整体系统架构、模块实现与安全边界均针对纯内网本地 AD 场景独立设计与研发。
 
 ---
 
