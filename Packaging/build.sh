@@ -1,6 +1,7 @@
 #!/bin/bash
 # 构建部署包，不执行安装或任何安装钩子。
 set -euo pipefail
+unset CDPATH
 
 fail() { printf 'build: %s\n' "$*" >&2; exit 1; }
 usage() {
@@ -61,13 +62,15 @@ if ((!dry_run)); then
     [[ $output == "$root/"* || $output == "$home/"* || $output == "$temp/"* ]] ||
         fail '输出目录必须位于工作区、用户主目录或 macOS 用户临时目录下'
     /bin/mkdir -p -- "$output"
+    # 不在用户指定的输出路径下构建或递归清理。只使用系统提供的当前用户私有临时目录。
+    source "$root/Packaging/build-workspace.sh"
     umask 077
-    work=$(/usr/bin/mktemp -d "$output/.keybridge-build.XXXXXXXX")
-    trap '/bin/rm -rf -- "$work"' EXIT
+    create_workspace "$temp" || fail '无法创建并验证私有暂存目录'
+    trap 'status=$?; cleanup_workspace "$work" "$work_identity" || { ((status != 0)) || status=1; }; exit "$status"' EXIT
     trap 'exit 1' HUP INT TERM
     umask 022
 else
-    work="$output/.keybridge-build.<temp>"
+    work='<macOS-user-temp>/keybridge-build.<temp>'
 fi
 
 run() {
@@ -138,6 +141,11 @@ run /usr/bin/productbuild "${product_args[@]}" "$archive"
 if [[ -n $sign_pkg ]]; then run /usr/sbin/pkgutil --check-signature "$archive"; fi
 final="$output/${archive##*/}"
 [[ ! -e $final && ! -L $final ]] || fail "输出已存在：$final"
-# 同一文件系统内以硬链接独占发布，防止并发构建覆盖已有产物。
-run /usr/bin/perl -e 'link($ARGV[0], $ARGV[1]) or die "cannot publish package: $!\n"' "$archive" "$final"
+# 输出卷可能与暂存卷不同。先复制到输出卷的临时文件，再用硬链接独占发布。
+run /usr/bin/perl -MFile::Temp=tempfile -MFile::Copy=copy -e '
+    my ($fh, $path) = tempfile(".keybridge-pkg.XXXXXXXX", DIR => $ARGV[1], UNLINK => 1);
+    binmode($fh) or die "cannot set package file mode: $!\n";
+    copy($ARGV[0], $fh) && close($fh) or die "cannot copy package: $!\n";
+    link($path, $ARGV[2]) or die "cannot publish package: $!\n";
+' "$archive" "$output" "$final"
 printf '%s\n' "输出：$final"

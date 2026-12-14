@@ -41,10 +41,9 @@ def check_static():
     for item in pppc['Services']['SystemPolicyAllFiles']:
         assert item['Authorization'] == 'Deny' and 'HX9QCZ9RCK' in item['CodeRequirement']
         run('/usr/bin/csreq', '-r=' + item['CodeRequirement'], '-t')
-    assert {(rule['RuleType'], rule['RuleValue'], rule['TeamIdentifier']) for rule in services['Rules']} == {
-        ('Label', 'com.keybridge.agent', 'HX9QCZ9RCK'), ('Label', 'com.keybridge.daemon', 'HX9QCZ9RCK')
-    }
-    print('PASS: PPPC 代码签名要求语法与后台服务匹配范围')
+    assert services['PayloadType'] == 'com.apple.servicemanagement'
+    assert services['Rules'] == [{'RuleType': 'TeamIdentifier', 'RuleValue': 'HX9QCZ9RCK'}]
+    print('PASS: PPPC 代码签名要求语法与后台服务精确 Schema')
 
 
 def check_plans(temp):
@@ -66,9 +65,38 @@ def check_plans(temp):
     assert not output.exists()
     recovery = PACK / 'emergency-recovery.sh'
     assert run(recovery) == run(recovery, '--dry-run')
-    assert 'DRY RUN' in run(recovery)
+    assert 'DRY RUN' in run(recovery) and '/private/var/backups/KeyBridgeAuthDB' in run(recovery)
     run(recovery, '--other', ok=False)
     print('PASS: 构建和回退 dry-run；无产物、无系统写入')
+
+
+def check_workspace(temp):
+    # 只调用暂存工具并操作 TemporaryDirectory 下的夹具；不运行实际构建。
+    run('/bin/bash', '-eu', '-c', r'''
+        unset CDPATH
+        source "$1"
+        parent="$2/private workspace parent"
+        mkdir -m 700 "$parent"
+        mkdir "$2/keep"
+        touch "$2/keep/marker"
+        create_workspace "$parent"
+        mkdir "$work/nested"
+        ln -s "$2/keep" "$work/nested/symlink"
+        cleanup_workspace "$work" "$work_identity"
+        [[ ! -e $work && -f "$2/keep/marker" ]]
+
+        create_workspace "$parent"
+        mv "$work" "$work.original"
+        ln -s "$2/keep" "$work"
+        if cleanup_workspace "$work" "$work_identity"; then exit 1; fi
+        [[ -L $work && -f "$2/keep/marker" ]]
+        unlink "$work"
+        mkdir -m 700 "$work"
+        touch "$work/marker"
+        if cleanup_workspace "$work" "$work_identity"; then exit 1; fi
+        [[ -f "$work/marker" && -d "$work.original" ]]
+    ''', 'fixture', PACK / 'build-workspace.sh', temp)
+    print('PASS: 私有暂存目录清理；不跟随链接，身份变化时拒绝清理')
 
 
 def check_health(temp):
@@ -120,25 +148,42 @@ def check_recovery_files(temp):
     target = temp / 'target.plist'
     assert rule('prepare', before, target).strip() == 'remove'
     assert plistlib.loads(target.read_bytes()) == base
+    run('/usr/bin/plutil', '-lint', '--', target)
+    rule('validate-target', target, before)
     snap_data = base | {'modified': 2.0}
     snapshot = fixture('snapshot.plist', snap_data)
-    assert rule('prepare', before, target, snapshot).strip() == 'remove'
-    assert plistlib.loads(target.read_bytes()) == snap_data
-    rule('verify', fixture('readback.plist', base | {'modified': 3.0}), target)
+    candidate = temp / 'candidate.plist'
+    bad_snapshot = fixture('not-equivalent.plist', base | {'shared': False})
+    assert rule('select-snapshot', target, bad_snapshot, candidate).strip() == 'skip'
+    assert not candidate.exists()
+    assert rule('select-snapshot', target, snapshot, candidate).strip() == 'selected'
+    assert plistlib.loads(candidate.read_bytes()) == snap_data and plistlib.loads(target.read_bytes()) == base
+    # 写入失败不得伪装成跳过或选中快照。
+    rule('select-snapshot', target, snapshot, temp / 'missing-parent' / 'candidate.plist', ok=False)
+    run('/usr/bin/plutil', '-lint', '--', candidate)
+    rule('validate-target', candidate, before)
+    rule('verify', fixture('readback.plist', base | {'modified': 3.0}), candidate)
     rule('unchanged', before, before)
     assert rule('prepare', snapshot, target).strip() == 'unchanged'
-    bad_snapshot = fixture('not-equivalent.plist', base | {'shared': False})
-    rule('prepare', before, target, bad_snapshot, ok=False)
+    rule('validate-target', bad_snapshot, before, ok=False)
+    rule('validate-target', before, before, ok=False)
     rule('verify', bad_snapshot, target, ok=False)
     rule('unchanged', before, target, ok=False)
-    for i, chain in enumerate([native + ['KeyBridgeAuth:login,privileged'], native[2:], native + [False]]):
-        rule('prepare', fixture(f'unsafe{i}.plist', base | {'mechanisms': chain}), target, ok=False)
-    print('PASS: 回退规则夹具（仅移除目标项、快照等价验证、回读拒绝及原生链保护）')
+    for i, changes in enumerate([
+        {'class': 'allow'}, {'mechanisms': []}, {'mechanisms': 'not-an-array'},
+        {'mechanisms': native + ['KeyBridgeAuth:login,privileged']}, {'mechanisms': native[2:]},
+        {'mechanisms': native + [False]},
+    ]):
+        unsafe = fixture(f'unsafe{i}.plist', base | changes)
+        rule('prepare', unsafe, target, ok=False)
+        rule('validate-target', unsafe, before, ok=False)
+    print('PASS: 回退规则夹具（独立暂存、快照写入失败、最终目标校验和原生链保护）')
 
 
 if __name__ == '__main__':
     check_static()
     with tempfile.TemporaryDirectory(prefix='keybridge-check-') as directory:
         check_plans(Path(directory))
+        check_workspace(Path(directory))
         check_health(Path(directory))
         check_recovery_files(Path(directory))
