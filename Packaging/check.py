@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""静态/dry-run 验收与临时文件夹具；不执行安装钩子，也不写真实 AuthDB。"""
+import json
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+PACK = ROOT / 'Packaging'
+
+
+def run(*args, ok=True, env=None):
+    result = subprocess.run(args, cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
+    if (result.returncode == 0) != ok:
+        raise RuntimeError(f'{args[0]} exited {result.returncode}: {result.stdout}{result.stderr}')
+    return result.stdout
+
+
+def check_static():
+    profiles = sorted((ROOT / 'Profiles').glob('*.mobileconfig'))
+    print(run('/usr/bin/plutil', '-lint', '--', *profiles, *sorted(PACK.glob('*.plist'))), end='')
+    for shell in sorted([*PACK.glob('*.sh'), *(PACK / 'scripts').iterdir()]):
+        run('/bin/bash', '-n', shell)
+    print('PASS: bash -n（逐个文件）')
+    deployment = plistlib.loads((ROOT / 'Profiles/com.keybridge.pppc.example.mobileconfig').read_bytes())
+    pppc, services = deployment['PayloadContent']
+    assert {item['Identifier'] for item in pppc['Services']['SystemPolicyAllFiles']} == {
+        'com.keybridge.agent', '/Library/PrivilegedHelperTools/com.keybridge.daemon', '/usr/local/bin/keybridge-migrate'
+    }
+    for item in pppc['Services']['SystemPolicyAllFiles']:
+        assert item['Authorization'] == 'Deny' and 'HX9QCZ9RCK' in item['CodeRequirement']
+        run('/usr/bin/csreq', '-r=' + item['CodeRequirement'], '-t')
+    assert {(rule['RuleType'], rule['RuleValue'], rule['TeamIdentifier']) for rule in services['Rules']} == {
+        ('Label', 'com.keybridge.agent', 'HX9QCZ9RCK'), ('Label', 'com.keybridge.daemon', 'HX9QCZ9RCK')
+    }
+    print('PASS: PPPC 代码签名要求语法与后台服务匹配范围')
+
+
+def check_plans(temp):
+    build = PACK / 'build.sh'
+    output = temp / 'no output created'
+    plan = run(build, '--dry-run')
+    for scheme in ['KeyBridgeAgent', 'KeyBridgeDaemon', 'KeyBridgeMigrator', 'KeyBridgeAuthPlugin']:
+        assert '-scheme ' + scheme + ' -configuration Release' in plan
+    for tool in ['xcodegen', 'pkgbuild', 'productbuild']:
+        assert tool in plan
+    unsigned = run(build, '--dry-run', '--unsigned', '--output', output)
+    assert 'codesign' not in unsigned
+    identities = ('--sign-app', 'Developer ID Application: Example (HX9QCZ9RCK)',
+                  '--sign-pkg', 'Developer ID Installer: Example (HX9QCZ9RCK)')
+    signed = run(build, '--dry-run', *identities, '--output', output)
+    assert signed.count('codesign --force') == 4 and '--check-signature' in signed
+    run(build, '--dry-run', '--unsigned', *identities, ok=False)
+    run(build, '--dry-run', '--sign-app', ok=False)
+    assert not output.exists()
+    recovery = PACK / 'emergency-recovery.sh'
+    assert run(recovery) == run(recovery, '--dry-run')
+    assert 'DRY RUN' in run(recovery)
+    run(recovery, '--other', ok=False)
+    print('PASS: 构建和回退 dry-run；无产物、无系统写入')
+
+
+def check_health(temp):
+    file = temp / 'health test.json'
+    original = dict(schemaVersion=1, clientVersion='0.1.0', updatedAt='2026-01-01T12:00:00Z',
+                    kerberosStatus='healthy', authDBStatus='healthy', networkMode='online', recentErrorCodes=[],
+                    passwordDaysRemaining=7, lastSyncAt='2026-01-01T11:00:00Z', lastSyncOutcome='success',
+                    extra='private\n</result>')
+    unknown = '<result>UNKNOWN|days=unknown|authdb=unknown|sync=unknown</result>\n'
+
+    def collect(path=file):
+        return run(PACK / 'mdm-extension-attribute.sh', env={**os.environ, 'KEYBRIDGE_HEALTH_FILE': str(path)})
+
+    assert collect() == unknown  # missing
+    file.write_text('{broken')
+    assert collect() == unknown
+    file.write_text(' ' * 8193)
+    assert collect() == unknown
+    for invalid in [dict(networkMode='online\n'), dict(lastSyncAt='2026-02-30T11:00:00Z'),
+                    dict(passwordDaysRemaining='7'), dict(recentErrorCodes=['unlisted'])]:
+        file.write_text(json.dumps(original | invalid))
+        assert collect() == unknown
+    file.write_text(json.dumps(original | dict(authDBStatus='drifted')))
+    assert collect() == '<result>DEGRADED|days=7|authdb=drifted|sync=2026-01-01T11:00:00Z</result>\n'
+    file.write_text(json.dumps(original))
+    assert collect() == '<result>OK|days=7|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'
+    alias = temp / 'alias'
+    alias.symlink_to(file)
+    assert collect(alias) == unknown
+    fifo = temp / 'fifo'
+    os.mkfifo(fifo)
+    assert collect(fifo) == unknown
+    print('PASS: 健康采集（正常、降级、缺失、损坏、超限、注入、符号链接及 FIFO）')
+
+
+def check_recovery_files(temp):
+    def fixture(name, obj):
+        path = temp / name
+        path.write_bytes(plistlib.dumps(obj))
+        return path
+
+    def rule(*args, ok=True):
+        return run('/usr/bin/osascript', '-l', 'JavaScript', PACK / 'authdb-recovery.js', *args, ok=ok)
+
+    native = ['builtin:policy-banner', 'loginwindow:login', 'builtin:authenticate,privileged', 'Other:keep']
+    base = {'class': 'evaluate-mechanisms', 'mechanisms': native, 'modified': 1.0, 'shared': True,
+            'nested': {'preserved': b'\x01\x02'}}
+    before = fixture('before.plist', base | {'mechanisms': native[:1] + ['KeyBridgeAuth:login'] + native[1:] + ['KeyBridgeAuth:login']})
+    target = temp / 'target.plist'
+    assert rule('prepare', before, target).strip() == 'remove'
+    assert plistlib.loads(target.read_bytes()) == base
+    snap_data = base | {'modified': 2.0}
+    snapshot = fixture('snapshot.plist', snap_data)
+    assert rule('prepare', before, target, snapshot).strip() == 'remove'
+    assert plistlib.loads(target.read_bytes()) == snap_data
+    rule('verify', fixture('readback.plist', base | {'modified': 3.0}), target)
+    rule('unchanged', before, before)
+    assert rule('prepare', snapshot, target).strip() == 'unchanged'
+    bad_snapshot = fixture('not-equivalent.plist', base | {'shared': False})
+    rule('prepare', before, target, bad_snapshot, ok=False)
+    rule('verify', bad_snapshot, target, ok=False)
+    rule('unchanged', before, target, ok=False)
+    for i, chain in enumerate([native + ['KeyBridgeAuth:login,privileged'], native[2:], native + [False]]):
+        rule('prepare', fixture(f'unsafe{i}.plist', base | {'mechanisms': chain}), target, ok=False)
+    print('PASS: 回退规则夹具（仅移除目标项、快照等价验证、回读拒绝及原生链保护）')
+
+
+if __name__ == '__main__':
+    check_static()
+    with tempfile.TemporaryDirectory(prefix='keybridge-check-') as directory:
+        check_plans(Path(directory))
+        check_health(Path(directory))
+        check_recovery_files(Path(directory))
