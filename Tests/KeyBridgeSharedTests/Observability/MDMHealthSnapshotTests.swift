@@ -31,6 +31,13 @@ final class MDMHealthSnapshotTests: XCTestCase {
         XCTAssertEqual(plistFields["lastSyncAt"] as? Date, snapshot.lastSyncAt)
     }
 
+    func testExpiryDayBoundaryInExtensionAttribute() throws {
+        for (days, status) in [(0, "DEGRADED"), (1, "OK")] {
+            let summary = MDMExtensionAttribute.summary(for: try healthySnapshot(passwordDaysRemaining: days))
+            XCTAssertEqual(summary, "\(status)|days=\(days)|authdb=healthy|sync=2026-12-14T08:30:00Z")
+        }
+    }
+
     func testUnknownFieldsAreNotRetainedAndInvalidFieldsFailClosed() throws {
         let json = try healthySnapshot().encoded()
         var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])

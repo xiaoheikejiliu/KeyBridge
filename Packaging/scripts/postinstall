@@ -5,7 +5,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 source "$(dirname -- "$0")/payload-paths.sh"
 require_live_install "$@"
-for path in "${bundle_dirs[@]}"; do
+for path in "${bundle_dirs[@]}" "$health_dir"; do
     check_path d "$path"
     [[ -d $path ]] || fail "缺少目录：$path"
 done
@@ -14,6 +14,6 @@ for path in "${executables[@]}" "${plists[@]}" "${resources[@]}"; do
     [[ -f $path ]] || fail "缺少文件：$path"
 done
 plutil -lint -- "${plists[@]}"
-chown -h root:wheel "${bundle_dirs[@]}" "${executables[@]}" "${plists[@]}" "${resources[@]}"
-chmod 0755 "${bundle_dirs[@]}" "${executables[@]}"
+chown -h root:wheel "$health_dir" "${bundle_dirs[@]}" "${executables[@]}" "${plists[@]}" "${resources[@]}"
+chmod 0755 "$health_dir" "${bundle_dirs[@]}" "${executables[@]}"
 chmod 0644 "${plists[@]}" "${resources[@]}"

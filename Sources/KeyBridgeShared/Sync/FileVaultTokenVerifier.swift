@@ -94,15 +94,20 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
 
     public func verifyAndPlan(username: String) -> FileVaultStatus {
         do { try LocalAccountPolicy.validate(username: username) } catch { return .identityUnknown }
+        return verifyAndPlan(username: username, expectedGUID: guid(username))
+    }
+
+    func verifyAndPlan(username: String, expectedGUID: UUID?) -> FileVaultStatus {
+        do { try LocalAccountPolicy.validate(username: username) } catch { return .identityUnknown }
         switch runner.read(.status)?.trimmingCharacters(in: .whitespacesAndNewlines) {
         case "FileVault is Off.": return .disabled
         case "FileVault is On.": break
         default: return .statusUnknown
         }
-        guard let id = guid(username) else { return .identityUnknown }
+        guard let id = expectedGUID, guid(username) == id else { return .identityUnknown }
         guard let token = tokenEnabled(username) else { return .tokenUnknown }
         guard let member = isCryptoUser(id) else { return .cryptoUsersUnknown }
-        if token && member { return .membershipVerified }
+        if token && member { return guid(username) == id ? .membershipVerified : .identityUnknown }
         let plan: TokenRefreshPlan = token ? .cryptoUser : (member ? .secureToken : .secureTokenAndCryptoUser)
         guard let refresher else { return .refreshRequired(plan, gate().refusal() ?? .privilegedServiceRequired) }
         guard !Task.isCancelled, guid(username) == id else { return .identityUnknown }
@@ -110,7 +115,7 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
                                                              gate: gate(), refresher: refresher) {
             return .refreshRequired(plan, refusal)
         }
-        guard guid(username) == id, tokenEnabled(username) == true, isCryptoUser(id) == true else {
+        guard tokenEnabled(username) == true, isCryptoUser(id) == true, guid(username) == id else {
             return .refreshRequired(plan, .postcheckFailed)
         }
         return .refreshedAndVerified

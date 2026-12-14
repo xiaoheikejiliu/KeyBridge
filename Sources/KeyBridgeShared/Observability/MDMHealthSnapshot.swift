@@ -122,7 +122,7 @@ public struct MDMHealthSnapshot: Codable, Equatable, Sendable {
         }
     }
 
-    private static func wholeSecond(_ date: Date) throws -> Date {
+    static func wholeSecond(_ date: Date) throws -> Date {
         let seconds = date.timeIntervalSince1970.rounded(.down)
         // Bound the date to the four-digit ISO 8601 year range used by the wire formats.
         guard (0..<253_402_300_800).contains(seconds) else { throw MDMHealthSnapshotError.invalidTimestamp }

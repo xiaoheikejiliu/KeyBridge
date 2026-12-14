@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import subprocess
 import tempfile
 
@@ -55,6 +56,17 @@ def check_plans(temp):
         assert '-scheme ' + scheme + ' -configuration Release' in plan
     for tool in ['xcodegen', 'pkgbuild', 'productbuild']:
         assert tool in plan
+    health_dir = '/Library/Application Support/KeyBridge'
+    assert any(args[:4] == ['/bin/mkdir', '-p', '-m', '0755'] and args[4:] == ['<macOS-user-temp>/keybridge-build.<temp>/root' + health_dir]
+               for args in (shlex.split(line) for line in plan.splitlines() if '/bin/mkdir' in line))
+    scripts = PACK / 'scripts'
+    assert run('/bin/bash', '-eu', '-c', 'source "$1"; printf %s "$health_dir"', 'fixture', scripts / 'payload-paths.sh') == health_dir
+    for hook in ('preinstall', 'postinstall'):
+        text = (scripts / hook).read_text()
+        assert '"$health_dir"; do' in text and 'check_path d "$path"' in text
+    post = (scripts / 'postinstall').read_text().splitlines()
+    for operation in ('chown -h root:wheel', 'chmod 0755'):
+        assert any(line.startswith(operation + ' ') and '"$health_dir"' in line for line in post)
     unsigned = run(build, '--dry-run', '--unsigned', '--output', output)
     assert 'codesign' not in unsigned
     identities = ('--sign-app', 'Developer ID Application: Example (HX9QCZ9RCK)',
@@ -124,6 +136,12 @@ def check_health(temp):
     assert collect() == '<result>DEGRADED|days=7|authdb=drifted|sync=2026-01-01T11:00:00Z</result>\n'
     file.write_text(json.dumps(original))
     assert collect() == '<result>OK|days=7|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'
+    for days, status in [(0, 'DEGRADED'), (1, 'OK')]:
+        file.write_text(json.dumps(original | dict(passwordDaysRemaining=days)))
+        assert collect() == f'<result>{status}|days={days}|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'
+    for code in ['fileVaultVerificationFailed', 'fileVaultRefreshFailed', 'keychainNotUpdated']:
+        file.write_text(json.dumps(original | dict(recentErrorCodes=[code], lastSyncOutcome='degraded')))
+        assert collect() == '<result>DEGRADED|days=7|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'
     alias = temp / 'alias'
     alias.symlink_to(file)
     assert collect(alias) == unknown

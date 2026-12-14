@@ -3,7 +3,14 @@ import Foundation
 
 @MainActor
 public final class AgentViewModel: ObservableObject {
-    @Published public private(set) var state = AgentState()
+    @Published public private(set) var state = AgentState() {
+        didSet { scheduleHealthReport() }
+    }
+    private let network: any NetworkPathObserver
+    private var networkMode: MDMHealthSnapshot.NetworkMode = .unknown
+    private var networkTask: Task<Void, Never>?
+    private var reportTask: Task<Void, Never>?
+    private var delivered: AgentHealthReport?
 
     private let store: ConfigStore
     private let notifications: any NotificationDispatcher
@@ -51,7 +58,9 @@ public final class AgentViewModel: ObservableObject {
                     try GSSKerberosClient(principal: $0, config: $1)
                 }, directory: @escaping (KeyBridgeConfig) throws -> any LDAPClient = { try SystemLDAPClient(config: $0) },
                 daemon: @escaping (KeyBridgeConfig) -> any AgentDaemonService = { DaemonClient(timeout: $0.networkTimeout) },
-                keychain: any LoginKeychainService = SystemLoginKeychainService()) {
+                keychain: any LoginKeychainService = SystemLoginKeychainService(),
+                network: any NetworkPathObserver = SystemNetworkPathObserver()) {
+        self.network = network
         self.store = store
         self.notifications = notifications
         self.username = username
@@ -61,9 +70,39 @@ public final class AgentViewModel: ObservableObject {
         self.daemon = daemon
         self.keychain = keychain
         store.start { [weak self] snapshot in self?.apply(snapshot) }
+        networkTask = Task { [weak self] in
+            for await path in network.updates() {
+                guard !Task.isCancelled, let self else { return }
+                networkMode = path.isSatisfied ? .online : .offline
+                scheduleHealthReport()
+            }
+        }
+    }
+
+    /// 单个在途上报。窗口结束时读取最新快照，期间的变化合并；旧回复不能晚于新回复覆盖文件。
+    private func scheduleHealthReport() {
+        guard !stopped, reportTask == nil else { return }
+        reportTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard let request = self?.nextHealthRequest() else { self?.reportTask = nil; return }
+            // 等待 XPC 时不持有模型；窗口/会话销毁可立即取消挂起的请求。
+            do { try await request.service.reportAgentHealth(request.report); self?.delivered = request.report }
+            catch { self?.delivered = nil } // 回复失败时，磁盘可能已不再是上一次确认的快照。
+            guard let self else { return }
+            reportTask = nil
+            if !stopped, (try? state.healthReport(network: networkMode)) != request.report { scheduleHealthReport() }
+        }
+    }
+
+    private func nextHealthRequest() -> (report: AgentHealthReport, service: any AgentDaemonService)? {
+        guard !stopped, let report = try? state.healthReport(network: networkMode), report != delivered else { return nil }
+        return (report, daemon(state.config))
     }
 
     deinit {
+        networkTask?.cancel()
+        reportTask?.cancel()
+        network.cancel()
         subscriptions.forEach { $0.cancel() }
         expiryTask?.cancel()
         operation?.cancel()
@@ -71,6 +110,9 @@ public final class AgentViewModel: ObservableObject {
 
     public func stop() {
         stopped = true
+        networkTask?.cancel()
+        reportTask?.cancel()
+        network.cancel()
         store.stop()
         cancelSubscriptions()
         expiryTask?.cancel()
@@ -127,7 +169,7 @@ public final class AgentViewModel: ObservableObject {
         subscriptions.append(Task { [weak self] in
             let health = try? await service.health()
             guard !Task.isCancelled else { return }
-            self?.state.daemonAvailable = health?.isRoot == true && health?.protocolVersion == 1
+            self?.state.daemonAvailable = health?.isRoot == true && health?.protocolVersion == DaemonHealth.currentProtocolVersion
         })
         guard let realm = config.kerberosRealm else { return }
         let principal = "\(username)@\(realm)"
@@ -241,7 +283,7 @@ public final class AgentViewModel: ObservableObject {
                     return
                 }
                 switch result {
-                case .indeterminate, .localSyncUnconfirmed, .keychainNotUpdated:
+                case .synced(false), .indeterminate, .localSyncUnconfirmed, .keychainNotUpdated:
                     state.writeReview = .completed(result)
                 default: break
                 }

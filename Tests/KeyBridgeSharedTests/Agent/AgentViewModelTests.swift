@@ -13,6 +13,14 @@ private final class Policy: PreferencesReading {
     }
 }
 
+private struct OnlinePath: NetworkPathObserver {
+    var snapshot: NetworkSnapshot? { .init(isSatisfied: true) }
+    func updates() -> AsyncStream<NetworkSnapshot> {
+        AsyncStream { $0.yield(.init(isSatisfied: true)); $0.finish() }
+    }
+    func cancel() {}
+}
+
 private final class SessionClock: RenewalClock {
     private let cancelled = OSAllocatedUnfairLock(initialState: [Duration]())
     var cancellations: [Duration] { cancelled.withLock { $0 } }
@@ -27,6 +35,13 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
     private(set) var reminders: [ExpiryReminder] = []
     private(set) var accounts: [String] = []
     private(set) var ticketChecks = 0
+    private(set) var reports: [AgentHealthReport] = []
+    private var rejectReport = false
+    func failNextReport() { rejectReport = true }
+    func reportAgentHealth(_ report: AgentHealthReport) async throws {
+        reports.append(report)
+        if rejectReport { rejectReport = false; throw KeyBridgeXPCError.disconnected }
+    }
     private let clock: SessionClock
     private var record: ADPasswordAttributes?
     private var reject = false
@@ -101,7 +116,7 @@ final class AgentViewModelTests: XCTestCase {
         let store = ConfigStore(source: policy, managedOnly: false)
         let viewModel = AgentViewModel(store: store, notifications: session, username: "hidden-user", clock: clock,
                                        kerberos: { _, _ in session }, directory: { _ in session },
-                                       daemon: { _ in session }, keychain: session)
+                                       daemon: { _ in session }, keychain: session, network: OnlinePath())
         return (viewModel, store)
     }
 
@@ -111,6 +126,38 @@ final class AgentViewModelTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTFail("等待状态流超时", line: line)
+    }
+
+    func testHealthCoalescesDuplicatesAndContinuesAfterReportFailure() async throws {
+        let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+        let (vm, _) = model(session, clock, policy)
+        defer { vm.stop() }
+        try await eventually { await session.reports.last?.kerberosStatus == .healthy && vm.state.daysRemaining == 5 }
+        let initial = await session.reports
+        XCTAssertEqual(initial.last?.passwordDaysRemaining, 5)
+        XCTAssertEqual(initial.last?.networkMode, .online)
+        vm.refresh()
+        try await Task.sleep(for: .milliseconds(300))
+        let afterRefresh = await session.reports
+        XCTAssertEqual(initial, afterRefresh)
+        await session.failNextReport()
+        await session.update(.init(userAccountControl: 512, pwdLastSet: 0))
+        vm.refresh()
+        try await eventually { await session.reports.last?.passwordDaysRemaining == 0 }
+        XCTAssertEqual(vm.state.icon, .expired)
+        // B 已被服务端接收但回复断连；恢复 A 不能命中上次成功的去重缓存。
+        await session.update(.init(userAccountControl: 512, passwordExpiryTime: ADTime.fileTime(from: clock.now().addingTimeInterval(5 * 86400))))
+        vm.refresh()
+        try await eventually { await session.reports.last == initial.last }
+        vm.submit(.manualSync, username: "hidden-user", config: vm.state.config, password: try input(), old: try input())
+        try await eventually { await session.reports.last?.lastSyncOutcome == .success }
+        let reports = await session.reports
+        XCTAssertEqual(reports.last?.lastSyncAt, clock.now())
+        XCTAssertEqual(vm.state.lastSyncResult, .synced)
+        for report in reports {
+            let json = String(decoding: try report.encoded(), as: UTF8.self)
+            XCTAssertFalse(json.contains("hidden-")); XCTAssertFalse(json.contains("example.test"))
+        }
     }
 
     func testHotPolicyReplacesBothSubscriptionsAndForwardsReminders() async throws {

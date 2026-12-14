@@ -52,7 +52,7 @@ sub summarize {
     my $errors = $j->{recentErrorCodes};
     return unless ref($errors) eq 'ARRAY' && @$errors <= 16;
     for my $code (@$errors) {
-        return unless token($code, qr/invalidConfiguration|authenticationFailed|policyRejected|directoryUnavailable|networkUnavailable|timedOut|localAccountFailed|syncFailed|migrationFailed|authDBMismatch|selfHealFailed|unauthorizedCaller|rateLimited|internalFailure/);
+        return unless token($code, qr/invalidConfiguration|authenticationFailed|policyRejected|directoryUnavailable|networkUnavailable|timedOut|localAccountFailed|syncFailed|migrationFailed|authDBMismatch|selfHealFailed|unauthorizedCaller|rateLimited|internalFailure|fileVaultVerificationFailed|fileVaultRefreshFailed|keychainNotUpdated/);
     }
     my $outcome = token($j->{lastSyncOutcome}, qr/success|failure|degraded|blocked/);
     my $sync = timestamp($j->{lastSyncAt});
@@ -63,7 +63,7 @@ sub summarize {
     return unless $days eq 'null' || $days =~ /\A-?[0-9]{1,19}\z/;
     my $status = 'UNKNOWN';
     if ($kerberos =~ /\A(?:expired|unavailable)\z/ || $authdb eq 'drifted' || $network eq 'offline'
-        || (defined($outcome) && $outcome ne 'success') || $days =~ /^-/) {
+        || (defined($outcome) && $outcome ne 'success') || ($days ne 'null' && $days <= 0)) {
         $status = 'DEGRADED';
     } elsif ($kerberos eq 'healthy' && $authdb eq 'healthy' && $network eq 'online'
         && ($outcome // '') eq 'success' && defined($sync)) {

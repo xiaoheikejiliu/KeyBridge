@@ -1,4 +1,5 @@
 # 安装钩子的共享清单；由 preinstall / postinstall source。
+health_dir='/Library/Application Support/KeyBridge'
 bundle_dirs=(/Applications/KeyBridgeAgent.app /Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle)
 executables=("${bundle_dirs[0]}/Contents/MacOS/KeyBridgeAgent" "${bundle_dirs[1]}/Contents/MacOS/KeyBridgeAuth"
     /Library/PrivilegedHelperTools/com.keybridge.daemon /usr/local/bin/keybridge-migrate)
