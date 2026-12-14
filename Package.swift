@@ -8,6 +8,7 @@ let package = Package(
     targets: [
         .target(name: "CLDAPShim", linkerSettings: [.linkedFramework("LDAP")]),
         .target(name: "KeyBridgeShared", dependencies: ["CLDAPShim"]),
-        .testTarget(name: "KeyBridgeSharedTests", dependencies: ["KeyBridgeShared", "CLDAPShim"]),
+        .testTarget(name: "KeyBridgeSharedTests", dependencies: ["KeyBridgeShared", "CLDAPShim"],
+                    exclude: ["AuthPlugin/check-native.sh"]),
     ]
 )

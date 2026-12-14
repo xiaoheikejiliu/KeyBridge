@@ -7,6 +7,7 @@ public enum SecureBufferError: Error { case invalidSize, allocationFailed, lockF
 final class LockedRegion {
     let base: UnsafeMutableRawPointer
     let count: Int
+    private var locked = true
 
     init(count: Int) throws {
         guard count > 0 else { throw SecureBufferError.invalidSize }
@@ -20,8 +21,15 @@ final class LockedRegion {
         self.count = count
     }
 
-    func wipe() { _ = memset_s(base, count, 0, count) }
-    deinit { wipe(); munlock(base, count); munmap(base, count) }
+    func wipe() {
+        _ = memset_s(base, count, 0, count)
+        if locked {
+            munlock(base, count)
+            locked = false
+        }
+    }
+
+    deinit { wipe(); munmap(base, count) }
 }
 
 public final class SecureBuffer: @unchecked Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
