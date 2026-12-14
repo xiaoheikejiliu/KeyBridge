@@ -39,8 +39,10 @@
       <!-- 守护进程与认证路由的附加策略：不属于通用解析器，但在同一偏好域强制下发。 -->
       <dict><key>mcx_preference_settings</key><dict>
         <!-- M08：与 ADGroupPrivilegeMapper 参数对应的预留键；当前版本尚未从 MDM 接线。
-             空管理员组仅创建标准用户。接线后，如需提权请使用专用安全组的完整 DN，
-             避免同名 CN 误匹配；blockedGroups 拒绝建号，deniedNames 为拒绝的本地短名。 -->
+             双保险：默认所有获准建号者均为标准用户。仅在显式启用 allowJITAdminElevation，
+             且 adminGroups 配置了专用 AD 安全组的完整 DN 并命中用户组成员身份时才允许提权。
+             不要使用短 CN；blockedGroups 拒绝建号，deniedNames 为拒绝的本地短名。 -->
+        <key>allowJITAdminElevation</key><false/>
         <key>adminGroups</key><array/>
         <key>blockedGroups</key><array/>
         <key>deniedNames</key><array/>

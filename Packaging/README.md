@@ -6,11 +6,25 @@
 - 在专用 macOS 构建机上，`./Packaging/build.sh --unsigned` 生成仅用于检查的包。生产构建须同时用 `--sign-app`、`--sign-pkg` 指定 Team `HX9QCZ9RCK` 的完整 Developer ID Application / Developer ID Installer 证书名称。产物默认为 `.build/packaging/KeyBridge-<版本>.pkg`，可用 `--output` 指定用户可写目录。暂存与清理仅在 macOS 用户私有临时目录下进行；目录身份不符时跳过清理并报错。脚本不会安装产物或执行安装钩子。
 - 包内为 macOS 13+ 的 arm64 / x86_64 Release 产物。生产发布前须另行完成 Apple 公证、装订和 MDM 试点验证。预装/后装钩子仅支持当前启动卷；不会加载服务，不会注册登录机制。现有 `/usr/local/bin` 如由非 root 所有、可由非 root 写入或为符号链接，安装会拒绝；不要为绕开检查而批量改动已有工具的权限。
 
-## MDM 策略与健康状态
+## 下发设备策略
 
-1. 从 `Profiles/` 复制模板，经已批准的设备级 MDM 下发。按实际环境配置目录端点、受信 CA 和固定 KDC 路由。后台允许规则只匹配 TeamID `HX9QCZ9RCK`，也会覆盖同一团队签名的其他后台项；下发前须确认该范围符合组织策略。PPPC 仍分别约束二进制路径或 Bundle ID 与签名。PPPC 默认不授予完全磁盘访问；在试点证明确有需要时，替换原策略并仅为需要的签名进程调整授权。
-2. 当前源码中 M08 组映射尚未接入 Managed Preferences，M07 登录插件仍是占位实现；M10/M12 的库也不等同于 Daemon 已接线。不要凭打包或模板校验结果就启用登录注入、自愈写入或提权。启用前必须验证断网、本地管理员登录和回退路径。
-3. 将 `mdm-extension-attribute.sh` 作为 MDM 扩展属性脚本。它只读 `/Library/Application Support/KeyBridge/health.json`，且只输出 `状态|days=…|authdb=…|sync=…` 的单行 `<result>`。文件缺失、损坏、超限或 schema 不兼容时返回 `UNKNOWN`。用 `KEYBRIDGE_HEALTH_FILE` 指定本地临时 JSON 做只读验证。
+从[客户端策略模板](../Profiles/com.keybridge.client.example.mobileconfig)复制一份，替换示例域名，确认 LDAPS 主机、受信 CA 与 KDC 路由。保留 `allowJITAdminElevation=false` 和空 `adminGroups`；模板不会自行启用 JIT 提权或注册登录机制。
+
+- **有 MDM（批量）**：通过设备通道向试点组下发客户端描述文件，确认生效后再分批部署已签名、公证的 `.pkg`。按需单独下发 [PPPC 与后台项模板](../Profiles/com.keybridge.pppc.example.mobileconfig)：后台项规则匹配 Team `HX9QCZ9RCK` 的所有签名后台项；PPPC 则约束路径或 Bundle ID 与签名，默认不授予完全磁盘访问。
+- **无 MDM（单机／试点）**：管理员打开已核验来源的客户端 `.mobileconfig`，在「系统设置」中搜索「描述文件」或「设备管理」，检查内容后批准安装。仅打开文件不算安装。该设备级描述文件把 `com.keybridge.client` 写在 `Forced` 下，因此手动安装后同样是强制受管偏好；`defaults write` 不能替代。此方式不等于 MDM 注册，也不能替代需要 MDM 的 PPPC 授权。
+
+## 安装后激活服务
+
+管理员确认包的签名、公证和策略后安装 `.pkg`，或由 MDM 下发包。`postinstall` 只校验并加固包内入口，不加载服务、不修改 `/var/db/auth.db`。Daemon 可随下次启动注册并按 XPC 请求启动；Agent 随下次 Aqua 登录加载。若要在当前会话生效，以下命令仅供**目标设备**的授权管理员使用（MDM 的 root 脚本无需 `sudo`）：
+
+1. 用 `sudo launchctl print system/com.keybridge.daemon` 检查注册状态。仅在服务尚未注册时执行 `sudo launchctl bootstrap system /Library/LaunchDaemons/com.keybridge.daemon.plist`，再用 `print` 确认。按需启动的 Daemon 不必一直显示为 running。
+2. 针对已登录的目标图形用户，用该用户的数值 UID **替换 `<uid>`**（不是 MDM 脚本的 root UID）。用 `sudo launchctl print gui/<uid>/com.keybridge.agent` 检查；未注册时执行 `sudo launchctl bootstrap gui/<uid> /Library/LaunchAgents/com.keybridge.agent.plist`，再用 `print` 确认。没有图形会话时等待用户登录，不要把 Agent 加载到 `system` 域。
+
+服务注册不等于启用登录插件。扩大部署前，应在试点设备验证断网登录、本地管理员登录和回退路径。
+
+## MDM 健康状态
+
+将 `mdm-extension-attribute.sh` 作为 MDM 扩展属性脚本。它只读 `/Library/Application Support/KeyBridge/health.json`，且只输出 `状态|days=…|authdb=…|sync=…` 的单行 `<result>`。文件缺失、损坏、超限或 schema 不兼容时返回 `UNKNOWN`。用 `KEYBRIDGE_HEALTH_FILE` 指定本地临时 JSON 做只读验证。
 
 ## 安全模式回退
 
