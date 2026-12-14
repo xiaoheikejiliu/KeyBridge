@@ -179,7 +179,6 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
             return key.withCString { setter(engine, $0, &value) }
         }
         guard status == errSecSuccess else { throw KeyBridgeXPCError.serviceUnavailable }
-        if key == LoginEngineHintKey.stageIntent { handoffWritten = true }
     }
 
     func readHintSecret(key: String) throws -> SecureBuffer? {
@@ -227,39 +226,33 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
     func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool {
         engineLock.lock()
         defer { engineLock.unlock() }
-        guard hasContextIO, engineActive, !resultCommitted,
-              DispatchTime.now() < deadline, !Task.isCancelled else {
+        guard hasContextIO, engineActive, !resultCommitted else { return false }
+        func failCommit() -> Bool {
+            clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.stageIntent)
+            handoffWritten = false
             return false
         }
+        guard DispatchTime.now() < deadline, !Task.isCancelled else { return failCommit() }
         let setter = callbacksStorage.pointee.SetHintValue
         if let oldSecret {
-            guard oldSecret.withUnsafeBytes({ !$0.isEmpty && !$0.contains(0) }) else { return false }
+            guard oldSecret.withUnsafeBytes({ !$0.isEmpty && !$0.contains(0) }) else { return failCommit() }
             let secretStatus: OSStatus = oldSecret.withUnsafeBytes { raw in
                 var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
                 return LoginEngineHintKey.oldCredential.withCString { setter(engine, $0, &value) }
             }
-            guard secretStatus == errSecSuccess else {
-                clearHintLocked(key: LoginEngineHintKey.oldCredential)
-                return false
-            }
+            guard secretStatus == errSecSuccess else { return failCommit() }
         }
         let intentStatus: OSStatus = intentData.withUnsafeBytes { raw in
             var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
             return LoginEngineHintKey.stageIntent.withCString { setter(engine, $0, &value) }
         }
         guard intentStatus == errSecSuccess, DispatchTime.now() < deadline, !Task.isCancelled else {
-            clearHintLocked(key: LoginEngineHintKey.oldCredential)
-            clearHintLocked(key: LoginEngineHintKey.stageIntent)
-            return false
+            return failCommit()
         }
         resultCommitted = true
         let resultStatus = callbacksStorage.pointee.SetResult(engine, .allow)
-        guard resultStatus == errSecSuccess else {
-            clearHintLocked(key: LoginEngineHintKey.oldCredential)
-            clearHintLocked(key: LoginEngineHintKey.stageIntent)
-            handoffWritten = false
-            return false
-        }
+        guard resultStatus == errSecSuccess else { return failCommit() }
         // 仅在 SetResult(.allow) 返回 errSecSuccess 后才标记交接完成。
         handoffWritten = true
         return true
