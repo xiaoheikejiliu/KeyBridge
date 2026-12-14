@@ -1,11 +1,15 @@
 ^Sources/KeyBridgeAuthPlugin/
 ^Sources/KeyBridgeShared/AuthPlugin/
 ^Sources/KeyBridgeShared/AuthDB/
+^Sources/KeyBridgeShared/JIT/JITWriteAuthorization\.swift$
 ^Sources/KeyBridgeShared/Sync/CredentialSyncCoordinator\.swift$
 ^Sources/KeyBridgeShared/Sync/LocalPasswordUpdater\.swift$
+^Sources/KeyBridgeShared/Sync/KeychainSyncAdapter\.swift$
+^Sources/KeyBridgeShared/Sync/PasswordDriftDetector\.swift$
 ^Sources/KeyBridgeDaemon/
 ^Tests/KeyBridgeSharedTests/AuthPlugin/
 ^Tests/KeyBridgeSharedTests/AuthDB/
+^Tests/KeyBridgeSharedTests/JIT/
 ^Tests/KeyBridgeSharedTests/Sync/
 ^Tests/KeyBridgeSharedTests/XPC/PasswordStageOrderTests\.swift$
 ^Packaging/authdb-recovery\.js$
