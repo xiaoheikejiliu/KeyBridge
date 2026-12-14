@@ -34,11 +34,9 @@ import os
     }
 
     private func change(username: String, old: consuming Data, new: consuming Data) throws {
-        let oldBuffer: SecureBuffer
-        do { oldBuffer = try old.consumePassword() }
-        catch { new.wipePassword(); throw error }
+        let oldBuffer = try PasswordTransport(receiving: consume old).consumeBuffer()
         defer { oldBuffer.wipe() }
-        let newBuffer = try new.consumePassword()
+        let newBuffer = try PasswordTransport(receiving: consume new).consumeBuffer()
         defer { newBuffer.wipe() }
         // 必须在当前 XPC 消息的同步调用栈中读取；不使用请求字段或 PID 推导调用者。
         guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier else {

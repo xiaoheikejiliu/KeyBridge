@@ -35,10 +35,11 @@ public struct DaemonClient: Sendable {
         guard oldPassword !== newPassword else { throw KeyBridgeXPCError.invalidPassword }
         // 签名要求用于收到的消息；在同一条连接上先验证无敏感内容的回复，再发送口令。
         _ = try await request { proxy, finish in proxy.ping { finish($0) } } then: { proxy, finish in
-            var old = oldPassword.consume { Data($0) }
-            var new = newPassword.consume { Data($0) }
-            defer { old.wipePassword(); new.wipePassword() }
-            proxy.syncLocalPassword(username: username, oldPassword: old, newPassword: new, withReply: finish)
+            PasswordTransport(consuming: oldPassword).withWireData { old in
+                PasswordTransport(consuming: newPassword).withWireData { new in
+                    proxy.syncLocalPassword(username: username, oldPassword: old, newPassword: new, withReply: finish)
+                }
+            }
         }
     }
 
