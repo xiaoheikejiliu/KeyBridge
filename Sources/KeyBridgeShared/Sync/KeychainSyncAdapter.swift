@@ -21,24 +21,21 @@ public protocol KeychainSyncAdapter: Sendable {
 public struct LoginKeychainAdapter: KeychainSyncAdapter {
     public init() {}
 
-    private func loginPath(_ username: String) throws(KeychainSyncError) -> String {
+    private func login(_ username: String) throws(KeychainSyncError) -> (KeychainDirectory, String, stat) {
         guard let account = try? SyncAccount.lookup(username), account.uid == geteuid(), getuid() == account.uid else {
             throw .wrongUserContext
         }
-        let path = account.home + "/Library/Keychains/login.keychain-db"
-        guard let canonical = realpath(path, nil) else { throw .unsafePath }
-        defer { free(canonical) }
-        var info = stat()
-        guard String(cString: canonical) == path, lstat(path, &info) == 0,
-              info.st_mode & S_IFMT == S_IFREG, info.st_uid == account.uid,
-              info.st_nlink == 1, info.st_mode & 0o022 == 0 else { throw .unsafePath }
-        return path
+        let directory = try KeychainDirectory.openHome(account.home, owner: account.uid)
+        let parent = account.home + "/Library/Keychains"
+        guard directory.matches(parent), let info = directory.file(KeychainDirectory.login) else { throw .unsafePath }
+        return (directory, parent, info)
     }
 
     public func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { oldPassword.wipe(); newPassword.wipe() }
         guard oldPassword !== newPassword, oldPassword.validSyncInput, newPassword.validSyncInput else { throw .invalidInput }
-        let path = try loginPath(username)
+        let (directory, parent, original) = try login(username)
+        let path = parent + "/" + KeychainDirectory.login
         // 此符号在 Security.framework 导出但部分 SDK 不声明；缺失时明确失败，不用命令行替代。
         typealias Change = @convention(c) (SecKeychain, UInt32, UnsafeRawPointer?, UInt32, UnsafeRawPointer?) -> OSStatus
         guard let framework = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_LOCAL) else {
@@ -49,6 +46,8 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         let change = unsafeBitCast(symbol, to: Change.self)
         var keychain: SecKeychain?
         guard SecKeychainOpen(path, &keychain) == errSecSuccess, let keychain else { throw .unavailable }
+        guard directory.matches(parent), let current = directory.file(KeychainDirectory.login),
+              KeychainDirectory.same(original, current) else { throw .unsafePath }
         let status = oldPassword.withUnsafeBytes { old in
             newPassword.withUnsafeBytes { new in
                 change(keychain, UInt32(old.count), old.baseAddress, UInt32(new.count), new.baseAddress)
@@ -60,13 +59,18 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
     public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { newPassword.wipe() }
         guard newPassword.validSyncInput else { throw .invalidInput }
-        let path = try loginPath(username)
-        try Self.archive(path: path, moveExclusive: { renamex_np($0, $1, UInt32(RENAME_EXCL)) == 0 }) {
+        let (directory, parent, original) = try login(username)
+        let name = KeychainDirectory.login
+        let path = parent + "/" + name
+        try Self.archive(path: name, moveExclusive: { directory.move($0, $1, original: original) }) {
+            guard directory.matches(parent) else { return false }
             var keychain: SecKeychain?
             let status = newPassword.withUnsafeBytes { bytes in
                 SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
             }
-            return status == errSecSuccess && keychain != nil && (try? loginPath(username)) == path
+            guard status == errSecSuccess, keychain != nil, directory.matches(parent),
+                  let replacement = directory.file(name) else { return false }
+            return !KeychainDirectory.same(original, replacement)
         }
     }
 
