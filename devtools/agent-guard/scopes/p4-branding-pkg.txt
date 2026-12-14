@@ -1,0 +1,6 @@
+^README\.md$
+^docs/assets/
+^Sources/KeyBridgeAgent/Resources/
+^project\.yml$
+^Packaging/
+^Profiles/

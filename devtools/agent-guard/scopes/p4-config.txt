@@ -1,0 +1,2 @@
+^Sources/KeyBridgeShared/Config/
+^Tests/KeyBridgeSharedTests/Config/

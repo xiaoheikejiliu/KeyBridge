@@ -1,0 +1,10 @@
+^Sources/KeyBridgeAuthPlugin/
+^Sources/KeyBridgeShared/AuthPlugin/
+^Sources/KeyBridgeShared/AuthDB/
+^Sources/KeyBridgeDaemon/
+^Tests/KeyBridgeSharedTests/AuthPlugin/
+^Tests/KeyBridgeSharedTests/AuthDB/
+^Packaging/authdb-recovery\.js$
+^Packaging/emergency-recovery\.sh$
+^Packaging/check\.py$
+^Packaging/README\.md$

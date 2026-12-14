@@ -1,0 +1,6 @@
+^Sources/KeyBridgeShared/XPC/
+^Sources/KeyBridgeShared/Agent/
+^Sources/KeyBridgeShared/Observability/
+^Tests/KeyBridgeSharedTests/XPC/
+^Tests/KeyBridgeSharedTests/Agent/
+^Tests/KeyBridgeSharedTests/Observability/
