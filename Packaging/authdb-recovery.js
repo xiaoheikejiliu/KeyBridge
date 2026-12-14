@@ -44,25 +44,48 @@ function equivalent(lhs, rhs, ignoreTimes) {
     return xml(left).isEqualToData(xml(right));
 }
 
+function withoutPlugin(current) {
+    const native = current.chain.filter(item => item !== policyMechanism);
+    validateNative(native);
+    const rule = current.rule.mutableCopy;
+    rule.setObjectForKey($(native), 'mechanisms');
+    return {rule, chain: native};
+}
+
+function save(rule, path) {
+    const data = xml(rule);
+    if (!data || data.isNil() || !data.writeToFileAtomically(path, true)) throw Error('cannot save target');
+}
+
 function run(args) {
     const action = args[0];
+    if (action === 'select-snapshot' && args.length === 4) {
+        const expected = readRule(args[1]);
+        validateNative(expected.chain);
+        let snapshot;
+        try {
+            snapshot = readRule(args[2]);
+            validateNative(snapshot.chain);
+        } catch (_) {
+            return 'skip';
+        }
+        // 快照只在与最小修改等价时才可恢复。保存错误不同于快照不匹配，必须中止。
+        if (!equivalent(snapshot.rule, expected.rule, ['modified'])) return 'skip';
+        save(snapshot.rule, args[3]);
+        return 'selected';
+    }
+    if (args.length !== 3) throw Error('invalid arguments');
     const current = readRule(args[1]);
     if (action === 'prepare') {
-        const native = current.chain.filter(item => item !== policyMechanism);
-        validateNative(native);
-        let target = current.rule.mutableCopy;
-        target.setObjectForKey($(native), 'mechanisms');
-        if (args.length === 4) {
-            // 快照只在与当前规则的最小修改等价时才可恢复。旧系统快照不可覆盖当前原生链或策略。
-            const snapshot = readRule(args[3]);
-            validateNative(snapshot.chain);
-            if (!equivalent(snapshot.rule, target, ['modified'])) throw Error('snapshot would change unrelated rule fields');
-            target = snapshot.rule;
-        }
-        if (!xml(target).writeToFileAtomically(args[2], false)) throw Error('cannot save target');
-        return native.length === current.chain.length ? 'unchanged' : 'remove';
+        const target = withoutPlugin(current);
+        save(target.rule, args[2]);
+        return target.chain.length === current.chain.length ? 'unchanged' : 'remove';
     }
     const expected = readRule(args[2]);
+    if (action === 'validate-target') {
+        validateNative(current.chain);
+        if (equivalent(current.rule, withoutPlugin(expected).rule, ['modified'])) return;
+    }
     if (action === 'verify') {
         validateNative(current.chain);
         // authd 自动更新 modified；该字段不属于登录策略。

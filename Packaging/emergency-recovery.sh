@@ -11,7 +11,7 @@ usage() { printf '%s\n' '用法：Packaging/emergency-recovery.sh [--dry-run | -
 service=system/com.keybridge.daemon
 right=system.login.console
 plugin=/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle
-snapshots='/Library/Application Support/KeyBridge/AuthDBSnapshots'
+snapshots=/private/var/backups/KeyBridgeAuthDB
 backups=/private/var/db/KeyBridge-Recovery
 case "${1---dry-run}" in
     --dry-run)
@@ -52,8 +52,13 @@ protected_file() {
     [[ $owner == 0 && $mode == 600 && $links == 1 && $entries != *$'\n'* ]]
 }
 
-helper="$(cd -- "$(dirname -- "$0")" && pwd -P)/authdb-recovery.js"
-[[ -f $helper ]] || fail '缺少同目录的 authdb-recovery.js'
+helper_dir=$(cd -P -- "$(dirname -- "$0")" && pwd -P) || fail '无法解析 helper 目录'
+helper="$helper_dir/authdb-recovery.js"
+protected_dirs "$helper_dir" && [[ -f $helper && ! -L $helper ]] || fail 'helper 路径不受保护或文件为符号链接'
+read -r helper_uid helper_mode helper_links < <(stat -f '%u %Lp %l' "$helper") || fail '无法检查 helper 属主'
+helper_entries=$(ls -blde "$helper") || fail '无法检查 helper ACL'
+[[ $helper_uid == 0 && $helper_mode =~ ^[0-7]+$ && $helper_links == 1 && $helper_entries != *$'\n'* ]] &&
+    (( (8#$helper_mode & 0022) == 0 )) || fail 'helper 须由 root 所有且不可由其他用户修改'
 check_rule() { osascript -l JavaScript "$helper" "$@"; }
 
 protected_dirs "${backups%/*}" || fail '备份父目录不安全'
@@ -81,15 +86,20 @@ action=$(check_rule prepare "$before" "$target") || fail '原始规则不安全�
 [[ $action == remove || $action == unchanged ]] || fail '未知恢复计划'
 if [[ $action == remove ]]; then
     if protected_dirs "$snapshots" && [[ $(stat -f '%Lp' "$snapshots") == 700 ]]; then
+        candidate="$work/system.login.console.snapshot-target.plist"
         for snapshot in "$snapshots"/system.login.console-*.plist; do
-            protected_file "$snapshot" || continue
-            if plutil -lint -s -- "$snapshot" && check_rule prepare "$before" "$target" "$snapshot" >/dev/null 2>&1; then
-                # helper 将等价快照重新序列化到私有目录；提交时不再读取快照原文件。
-                printf '%s\n' '采用已验证的受保护快照。'
-                break
-            fi
+            protected_file "$snapshot" && plutil -lint -s -- "$snapshot" || continue
+            decision=$(check_rule select-snapshot "$target" "$snapshot" "$candidate") || fail '无法保存快照目标'
+            case "$decision" in
+                skip) continue ;;
+                selected) target=$candidate; printf '%s\n' '采用已验证的受保护快照。'; break ;;
+                *) fail '未知快照选择结果' ;;
+            esac
         done
     fi
+    # 回退与快照使用相同的写前门禁：校验将提交的私有副本，而非其来源。
+    plutil -lint -- "$target" || fail '最终目标不是合法 plist'
+    check_rule validate-target "$target" "$before" || fail '最终目标规则不安全，未修改 AuthDB'
     read_rule "$work/system.login.console.prewrite.plist"
     check_rule unchanged "$work/system.login.console.prewrite.plist" "$before" || fail '规则已变化，请人工核查'
     write_ok=1
