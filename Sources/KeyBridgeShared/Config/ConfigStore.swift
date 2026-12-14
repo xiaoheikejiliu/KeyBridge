@@ -5,9 +5,13 @@ public struct PreferenceValues {
     public var values: [String: Any]
     public var forcedKeys: Set<ConfigKey>
 
-    public init(values: [String: Any], forcedKeys: Set<ConfigKey> = []) {
+    /// 无法可靠判定的受管策略键；不同于未下发。
+    public var failedKeys: Set<ConfigKey>
+
+    public init(values: [String: Any], forcedKeys: Set<ConfigKey> = [], failedKeys: Set<ConfigKey> = []) {
         self.values = values
         self.forcedKeys = forcedKeys
+        self.failedKeys = failedKeys
     }
 }
 
@@ -16,18 +20,71 @@ public protocol PreferencesReading {
 }
 
 public struct SystemPreferencesReader: PreferencesReading {
-    public init() {}
+    private let synchronize: () -> Bool
+    private let isForced: (ConfigKey) -> Bool
+    private let copyValue: (ConfigKey) -> Any?
+
+    public init() {
+        let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
+        self.init(synchronize: { CFPreferencesAppSynchronize(domain) },
+                  isForced: { CFPreferencesAppValueIsForced($0.rawValue as CFString, domain) },
+                  copyValue: { CFPreferencesCopyAppValue($0.rawValue as CFString, domain) })
+    }
+
+    init(synchronize: @escaping () -> Bool, isForced: @escaping (ConfigKey) -> Bool,
+         copyValue: @escaping (ConfigKey) -> Any?) {
+        self.synchronize = synchronize
+        self.isForced = isForced
+        self.copyValue = copyValue
+    }
+
+    private struct Sample: Equatable {
+        let forcedBefore: Bool
+        let value: NSObject?
+        let forcedAfter: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.forcedBefore == rhs.forcedBefore && lhs.forcedAfter == rhs.forcedAfter && equalValues(lhs.value, rhs.value)
+        }
+
+        // NSNumber.isEqual 会把 true 与 1 视为相同，但策略解析严格区分布尔与数字。
+        private static func equalValues(_ lhs: NSObject?, _ rhs: NSObject?) -> Bool {
+            guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+            guard CFGetTypeID(lhs) == CFGetTypeID(rhs) else { return false }
+            if let a = lhs as? [NSObject], let b = rhs as? [NSObject] {
+                return a.count == b.count && zip(a, b).allSatisfy(equalValues)
+            }
+            if let a = lhs as? [String: NSObject], let b = rhs as? [String: NSObject] {
+                return a.count == b.count && a.allSatisfy { equalValues($0.value, b[$0.key]) }
+            }
+            return lhs.isEqual(rhs)
+        }
+    }
+
+    private func readPass() -> [ConfigKey: Sample]? {
+        guard synchronize() else { return nil }
+        var samples: [ConfigKey: Sample] = [:]
+        for key in ConfigKey.allCases {
+            let before = isForced(key)
+            let value = copyValue(key) as? NSObject
+            samples[key] = Sample(forcedBefore: before, value: value, forcedAfter: isForced(key))
+        }
+        return samples
+    }
 
     public func read() -> PreferenceValues {
-        let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
-        CFPreferencesAppSynchronize(domain)
+        // 先比较完整的原始观测，再过滤未受管的值，避免合成从未下发的策略。
+        guard let first = readPass(), let second = readPass(), first == second else {
+            return .init(values: [:], failedKeys: Set(ConfigKey.allCases))
+        }
         var result = PreferenceValues(values: [:])
-        for key in ConfigKey.allCases {
-            let name = key.rawValue as CFString
-            if let value = CFPreferencesCopyAppValue(name, domain) {
-                result.values[key.rawValue] = value
-                if CFPreferencesAppValueIsForced(name, domain) { result.forcedKeys.insert(key) }
+        for (key, sample) in second {
+            guard sample.forcedBefore == sample.forcedAfter, !sample.forcedBefore || sample.value != nil else {
+                result.failedKeys.insert(key)
+                continue
             }
+            if sample.forcedBefore { result.forcedKeys.insert(key) }
+            if sample.forcedBefore || !key.requiresManagement { result.values[key.rawValue] = sample.value }
         }
         return result
     }
@@ -87,10 +144,12 @@ public final class ConfigStore {
     deinit { polling?.cancel() }
 
     private static func snapshot(from raw: PreferenceValues, managedOnly: Bool) -> ConfigSnapshot {
-        let values = managedOnly ? raw.values.filter { key, _ in
-            ConfigKey(rawValue: key).map(raw.forcedKeys.contains) ?? false
-        } : raw.values
-        let parsed = KeyBridgeConfig.parse(values)
+        let values = raw.values.filter { name, _ in
+            guard let key = ConfigKey(rawValue: name) else { return false }
+            return raw.forcedKeys.contains(key) || (!managedOnly && !key.requiresManagement)
+        }
+        let missing = raw.forcedKeys.filter { raw.values[$0.rawValue] == nil }
+        let parsed = KeyBridgeConfig.parse(values, failedKeys: raw.failedKeys.union(missing))
         return .init(config: parsed.config, forcedKeys: raw.forcedKeys, issues: parsed.issues)
     }
 
