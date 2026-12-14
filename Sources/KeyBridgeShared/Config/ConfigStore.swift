@@ -87,9 +87,10 @@ public final class ConfigStore {
     deinit { polling?.cancel() }
 
     private static func snapshot(from raw: PreferenceValues, managedOnly: Bool) -> ConfigSnapshot {
-        let values = managedOnly ? raw.values.filter { key, _ in
-            ConfigKey(rawValue: key).map(raw.forcedKeys.contains) ?? false
-        } : raw.values
+        let values = raw.values.filter { name, _ in
+            guard let key = ConfigKey(rawValue: name) else { return false }
+            return raw.forcedKeys.contains(key) || (!managedOnly && !key.requiresManagement)
+        }
         let parsed = KeyBridgeConfig.parse(values)
         return .init(config: parsed.config, forcedKeys: raw.forcedKeys, issues: parsed.issues)
     }

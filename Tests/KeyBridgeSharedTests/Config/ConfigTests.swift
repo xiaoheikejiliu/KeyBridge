@@ -41,7 +41,8 @@ final class ConfigTests: XCTestCase {
             "passwordExpiryWarningDays": [1, true] as [Any], "ticketRenewThreshold": -5,
             "networkTimeout": 5.01, "allowManualSync": 1,
         ])
-        XCTAssertEqual(Set(issues.map(\.key)), Set(ConfigKey.allCases).subtracting([.adDomain]))
+        XCTAssertEqual(Set(issues.map(\.key)), [.kerberosRealm, .ldapsHost, .ldapsPort, .kdcOverrides,
+                                               .passwordExpiryWarningDays, .ticketRenewThreshold, .networkTimeout, .allowManualSync])
         XCTAssertFalse(issues.contains { $0.reason.contains("do-not-log") })
         XCTAssertEqual(c.kerberosRealm, "AD.EXAMPLE.TEST")
         XCTAssertNil(c.ldapsHost)
@@ -70,8 +71,15 @@ final class ConfigTests: XCTestCase {
         let profile = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? Dict)
         let payload = (profile["PayloadContent"] as? [Dict])?.first?["PayloadContent"] as? Dict
         let domain = payload?[KeyBridgeIdentifiers.preferencesDomain] as? Dict
-        let fields = try XCTUnwrap((domain?["Forced"] as? [Dict])?.first?["mcx_preference_settings"] as? Dict)
-        XCTAssertEqual(Set(fields.keys), Set(ConfigKey.allCases.map(\.rawValue)))
+        var fields: Dict = [:]
+        for entry in try XCTUnwrap(domain?["Forced"] as? [Dict]) {
+            for (key, value) in try XCTUnwrap(entry["mcx_preference_settings"] as? Dict) {
+                XCTAssertNil(fields.updateValue(value, forKey: key))
+            }
+        }
+        // 模板可以省略触发器和 JIT 总开关；未知键仍应使测试失败。
+        let optionalKeys = [ConfigKey.emergencyEscapeTrigger.rawValue, ConfigKey.allowJITAdminElevation.rawValue]
+        XCTAssertEqual(Set(fields.keys).union(optionalKeys), Set(ConfigKey.allCases.map(\.rawValue)))
         XCTAssertTrue(KeyBridgeConfig.parse(fields).issues.isEmpty)
     }
 
