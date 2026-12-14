@@ -29,7 +29,11 @@ public struct EmergencyEscapePolicy: Equatable, Sendable {
 
     /// 在配置刷新时加载并缓存，勿在登录关键路径同步访问偏好服务。未强制下发的值一律忽略。
     public static func loadManaged() throws -> Self {
-        let raw = SystemPreferencesReader().read()
+        try loadManaged(from: SystemPreferencesReader())
+    }
+
+    static func loadManaged(from reader: SystemPreferencesReader) throws -> Self {
+        let raw = reader.read()
         guard raw.failedKeys.isEmpty else { throw EscapePolicyError.invalidManagedPolicy }
         return try parseManaged(raw.values.filter { name, _ in
             ConfigKey(rawValue: name).map(raw.forcedKeys.contains) == true

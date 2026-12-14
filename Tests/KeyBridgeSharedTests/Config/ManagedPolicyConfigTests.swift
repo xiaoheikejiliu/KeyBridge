@@ -23,32 +23,36 @@ final class ManagedPolicyConfigTests: XCTestCase {
         let config = snapshot.config
         XCTAssertFalse(config.allowJITAdminElevation, file: file, line: line)
         XCTAssertFalse(config.authDBRepairEnabled, file: file, line: line)
+        XCTAssertFalse(config.emergencyEscapeEnabled, file: file, line: line)
         XCTAssertNil(config.makeEmergencyEscapePolicy(), file: file, line: line)
+        XCTAssertEqual(config.invalidKDCOverrides, keys.contains(.kdcOverrides), file: file, line: line)
         let mapper = config.makeJITPrivilegeMapper()
         XCTAssertEqual(mapper.role(memberOf: [adminDN]), .standard, file: file, line: line)
         XCTAssertTrue(mapper.isBlocked(username: "worker", memberOf: [adminDN]), file: file, line: line)
     }
 
     @MainActor func testSynchronizationFailureRevokesPolicyUntilSuccessfulReload() {
-        var synchronized = true
+        var pass = 0, failingPass = 0
         let values = policy
-        let reader = SystemPreferencesReader(synchronize: { synchronized }, isForced: { values[$0.rawValue] != nil },
-                                             copyValue: { values[$0.rawValue] })
+        let reader = SystemPreferencesReader(synchronize: { pass += 1; return pass != failingPass },
+                                             isForced: { values[$0.rawValue] != nil }, copyValue: { values[$0.rawValue] })
         let store = ConfigStore(source: reader)
         let good = store.current
         XCTAssertTrue(good.config.authDBRepairEnabled)
-        synchronized = false
-        store.reload()
-        assertReadFailure(store.current, keys: Set(values.keys.compactMap(ConfigKey.init(rawValue:))))
-        synchronized = true
-        store.reload()
-        XCTAssertEqual(store.current, good)
+        for failure in [1, 2] {
+            pass = 0; failingPass = failure
+            store.reload()
+            assertReadFailure(store.current, keys: Set(ConfigKey.allCases))
+            failingPass = 0
+            store.reload()
+            XCTAssertEqual(store.current, good)
+        }
     }
 
     @MainActor func testPartialForcedReadFailureRevokesAllSecurityPolicies() {
         let values = policy
-        for key in ConfigKey.allCases where values[key.rawValue] != nil {
-            let reader = SystemPreferencesReader(synchronize: { true }, isForced: { values[$0.rawValue] != nil },
+        for key in ConfigKey.allCases {
+            let reader = SystemPreferencesReader(synchronize: { true }, isForced: { $0 == key || values[$0.rawValue] != nil },
                                                  copyValue: { $0 == key ? nil : values[$0.rawValue] })
             assertReadFailure(ConfigStore(source: reader).current, keys: [key])
         }
@@ -58,13 +62,65 @@ final class ManagedPolicyConfigTests: XCTestCase {
         let values = policy
         for initiallyForced in [true, false] {
             var forced = initiallyForced
-            let reader = SystemPreferencesReader(synchronize: { true }, isForced: {
-                $0 == .emergencyEscapeTrigger ? forced : values[$0.rawValue] != nil
+            let reader = SystemPreferencesReader(synchronize: { forced = initiallyForced; return true }, isForced: {
+                $0 == .kdcOverrides ? forced : values[$0.rawValue] != nil
             }, copyValue: { key in
-                if key == .emergencyEscapeTrigger { forced.toggle() }
+                if key == .kdcOverrides { forced.toggle(); return ["dc.example.test"] }
                 return values[key.rawValue]
             })
-            assertReadFailure(ConfigStore(source: reader, managedOnly: false).current, keys: [.emergencyEscapeTrigger])
+            assertReadFailure(ConfigStore(source: reader, managedOnly: false).current, keys: [.kdcOverrides])
+        }
+    }
+
+    @MainActor func testMissingForcedPinInSnapshotBlocksDiscoveryUntilReload() async throws {
+        struct NoDiscovery: SRVQuerying {
+            func records(for absoluteName: String, timeout: TimeInterval) async throws -> [SRVRecord] {
+                XCTFail("强制端点不可读时不应查询 DNS")
+                return []
+            }
+        }
+        let source = Reader(policy)
+        source.raw.values["kerberosRealm"] = "example.test"
+        source.raw.values["kdcOverrides"] = ["dc.example.test"]
+        source.raw.forcedKeys = Set(source.raw.values.keys.compactMap(ConfigKey.init(rawValue:)))
+        let store = ConfigStore(source: source)
+        let good = store.current
+        source.raw.values.removeValue(forKey: "kdcOverrides")
+        store.reload()
+        assertReadFailure(store.current, keys: [.kdcOverrides])
+        let resolver = SRVResolver(query: NoDiscovery())
+        do {
+            _ = try await resolver.resolve(.kdc, config: store.current.config)
+            XCTFail("应拒绝解析")
+        } catch { XCTAssertEqual(error as? KerberosError, .invalidKDCOverrides) }
+        XCTAssertThrowsError(try KerberosRoutingVerifier { XCTFail("不应读取路由"); return [] }.verify(config: store.current.config)) {
+            XCTAssertEqual($0 as? KerberosError, .invalidKDCOverrides)
+        }
+        source.raw.values["kdcOverrides"] = ["dc.example.test"]
+        store.reload()
+        XCTAssertEqual(store.current, good)
+        let endpoints = try await resolver.resolve(.kdc, config: store.current.config)
+        XCTAssertEqual(endpoints.map(\.target), ["dc.example.test"])
+    }
+
+    @MainActor func testPolicySwitchBetweenPassesRejectsWholeSnapshotAndManagedEscape() {
+        let first = policy
+        // 分别只改来源、移除触发器、只改值、只改 plist 类型（1 不是布尔 true）。
+        for change in ["source", "remove", "value", "type"] {
+            var second = first
+            switch change {
+            case "remove": second.removeValue(forKey: "emergencyEscapeTrigger")
+            case "value": second["emergencyEscapeTrigger"] = "Desk-2"
+            case "type": second["emergencyEscapeEnabled"] = NSNumber(value: 1)
+            default: break
+            }
+            var secondPass = true
+            let reader = SystemPreferencesReader(synchronize: { secondPass.toggle(); return true }, isForced: { key in
+                if secondPass && change == "source" && key == .emergencyEscapeTrigger { return false }
+                return (secondPass ? second : first)[key.rawValue] != nil
+            }, copyValue: { (secondPass ? second : first)[$0.rawValue] })
+            assertReadFailure(ConfigStore(source: reader).current, keys: Set(ConfigKey.allCases))
+            XCTAssertThrowsError(try EmergencyEscapePolicy.loadManaged(from: reader))
         }
     }
 

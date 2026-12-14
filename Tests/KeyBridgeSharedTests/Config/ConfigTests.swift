@@ -77,9 +77,10 @@ final class ConfigTests: XCTestCase {
                 XCTAssertNil(fields.updateValue(value, forKey: key))
             }
         }
-        // 模板可以省略触发器和 JIT 总开关；未知键仍应使测试失败。
-        let optionalKeys = [ConfigKey.emergencyEscapeTrigger.rawValue, ConfigKey.allowJITAdminElevation.rawValue]
-        XCTAssertEqual(Set(fields.keys).union(optionalKeys), Set(ConfigKey.allCases.map(\.rawValue)))
+        XCTAssertEqual(Set(fields.keys).union([ConfigKey.emergencyEscapeTrigger.rawValue]), Set(ConfigKey.allCases.map(\.rawValue)))
+        let elevation = try XCTUnwrap(fields[ConfigKey.allowJITAdminElevation.rawValue] as? NSNumber)
+        XCTAssertEqual(CFGetTypeID(elevation), CFBooleanGetTypeID())
+        XCTAssertFalse(elevation.boolValue)
         XCTAssertTrue(KeyBridgeConfig.parse(fields).issues.isEmpty)
     }
 

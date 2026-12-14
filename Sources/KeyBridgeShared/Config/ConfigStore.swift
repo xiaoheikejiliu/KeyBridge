@@ -38,20 +38,53 @@ public struct SystemPreferencesReader: PreferencesReading {
         self.copyValue = copyValue
     }
 
+    private struct Sample: Equatable {
+        let forcedBefore: Bool
+        let value: NSObject?
+        let forcedAfter: Bool
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.forcedBefore == rhs.forcedBefore && lhs.forcedAfter == rhs.forcedAfter && equalValues(lhs.value, rhs.value)
+        }
+
+        // NSNumber.isEqual 会把 true 与 1 视为相同，但策略解析严格区分布尔与数字。
+        private static func equalValues(_ lhs: NSObject?, _ rhs: NSObject?) -> Bool {
+            guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+            guard CFGetTypeID(lhs) == CFGetTypeID(rhs) else { return false }
+            if let a = lhs as? [NSObject], let b = rhs as? [NSObject] {
+                return a.count == b.count && zip(a, b).allSatisfy(equalValues)
+            }
+            if let a = lhs as? [String: NSObject], let b = rhs as? [String: NSObject] {
+                return a.count == b.count && a.allSatisfy { equalValues($0.value, b[$0.key]) }
+            }
+            return lhs.isEqual(rhs)
+        }
+    }
+
+    private func readPass() -> [ConfigKey: Sample]? {
+        guard synchronize() else { return nil }
+        var samples: [ConfigKey: Sample] = [:]
+        for key in ConfigKey.allCases {
+            let before = isForced(key)
+            let value = copyValue(key) as? NSObject
+            samples[key] = Sample(forcedBefore: before, value: value, forcedAfter: isForced(key))
+        }
+        return samples
+    }
+
     public func read() -> PreferenceValues {
-        guard synchronize() else {
-            return .init(values: [:], failedKeys: Set(ConfigKey.allCases.filter(\.requiresManagement)))
+        // 先比较完整的原始观测，再过滤未受管的值，避免合成从未下发的策略。
+        guard let first = readPass(), let second = readPass(), first == second else {
+            return .init(values: [:], failedKeys: Set(ConfigKey.allCases))
         }
         var result = PreferenceValues(values: [:])
-        for key in ConfigKey.allCases {
-            let forced = isForced(key)
-            let value = copyValue(key)
-            guard forced == isForced(key), !forced || value != nil else {
-                if key.requiresManagement { result.failedKeys.insert(key) }
+        for (key, sample) in second {
+            guard sample.forcedBefore == sample.forcedAfter, !sample.forcedBefore || sample.value != nil else {
+                result.failedKeys.insert(key)
                 continue
             }
-            if forced { result.forcedKeys.insert(key) }
-            if forced || !key.requiresManagement { result.values[key.rawValue] = value }
+            if sample.forcedBefore { result.forcedKeys.insert(key) }
+            if sample.forcedBefore || !key.requiresManagement { result.values[key.rawValue] = sample.value }
         }
         return result
     }
@@ -115,7 +148,7 @@ public final class ConfigStore {
             guard let key = ConfigKey(rawValue: name) else { return false }
             return raw.forcedKeys.contains(key) || (!managedOnly && !key.requiresManagement)
         }
-        let missing = raw.forcedKeys.filter { $0.requiresManagement && raw.values[$0.rawValue] == nil }
+        let missing = raw.forcedKeys.filter { raw.values[$0.rawValue] == nil }
         let parsed = KeyBridgeConfig.parse(values, failedKeys: raw.failedKeys.union(missing))
         return .init(config: parsed.config, forcedKeys: raw.forcedKeys, issues: parsed.issues)
     }
