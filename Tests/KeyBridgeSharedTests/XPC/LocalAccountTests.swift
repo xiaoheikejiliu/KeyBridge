@@ -19,10 +19,29 @@ final class LocalAccountTests: XCTestCase {
         }
     }
 
+    private let localUser = [kODAttributeTypeMetaNodeLocation: ["/Local/Default"],
+                             kODAttributeTypeUniqueID: ["501"],
+                             kODAttributeTypeUserShell: ["/bin/zsh"],
+                             kODAttributeTypeNFSHomeDirectory: ["/Users/amy"],
+                             kODAttributeTypeAuthenticationAuthority: [";ShadowHash;HASHLIST:test"]]
+
+    func testRejectsServiceAccountsEvenForRoot() {
+        let invalid = [kODAttributeTypeUserShell: ["/usr/bin/false", "/sbin/nologin", "/bin/false", "/usr/sbin/NOLOGIN"],
+                       kODAttributeTypeNFSHomeDirectory: ["/var/empty", "/private/var/empty/", "/dev/null", "/var//empty/", "/"]]
+        for (key, paths) in invalid {
+            for value: [String]? in paths.map({ [$0] }) + [nil, [], [""], ["relative"], ["/x", "/y"]] {
+                var attributes = localUser
+                attributes[key] = value
+                XCTAssertThrowsError(try LocalAccountPolicy.authorize(username: "amy", recordName: "amy",
+                    attributes: attributes as NSDictionary, callerUID: 0)) {
+                    XCTAssertEqual($0 as? KeyBridgeXPCError, .accountNotAllowed)
+                }
+            }
+        }
+    }
+
     func testOnlyLocalPrimaryNameAndAuthorizedUID() throws {
-        var attributes = [kODAttributeTypeMetaNodeLocation: ["/Local/Default"],
-                          kODAttributeTypeUniqueID: ["501"],
-                          kODAttributeTypeAuthenticationAuthority: [";ShadowHash;HASHLIST:test"]]
+        var attributes = localUser
         func authorize(_ caller: uid_t, recordName: String = "amy") throws -> uid_t {
             try LocalAccountPolicy.authorize(username: "amy", recordName: recordName,
                                              attributes: attributes as NSDictionary, callerUID: caller)

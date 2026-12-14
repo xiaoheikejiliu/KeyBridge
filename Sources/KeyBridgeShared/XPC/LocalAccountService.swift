@@ -21,11 +21,24 @@ enum LocalAccountPolicy {
         (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte)
     }
 
+    private static func accountPath(_ attribute: Any?) -> String? {
+        guard let values = attribute as? [String], values.count == 1 else { return nil }
+        let path = values[0].lowercased()
+        guard path.hasPrefix("/"), !path.contains("\0"), !path.hasSuffix(" ") else { return nil }
+        let parts = path.split(separator: "/")
+        guard !parts.isEmpty, !parts.contains("."), !parts.contains("..") else { return nil }
+        return "/" + parts.joined(separator: "/")
+    }
+
     static func authorize(username: String, recordName: String, attributes: NSDictionary, callerUID: uid_t) throws -> uid_t {
         // 拒绝别名、移动账号缓存、缺失或有歧义的属性；root 只能豁免调用者 UID 一致性。
         guard username == recordName,
               attributes[kODAttributeTypeMetaNodeLocation] as? [String] == [localNode],
               attributes[kODAttributeTypeOriginalNodeName] == nil,
+              let shell = accountPath(attributes[kODAttributeTypeUserShell]),
+              !shell.hasSuffix("/false"), !shell.hasSuffix("/nologin"),
+              let home = accountPath(attributes[kODAttributeTypeNFSHomeDirectory]),
+              !["/var/empty", "/private/var/empty", "/dev/null"].contains(home),
               let authorities = attributes[kODAttributeTypeAuthenticationAuthority] as? [String],
               authorities.contains(where: { $0.lowercased().hasPrefix(";shadowhash;") }),
               !authorities.contains(where: { $0.lowercased().contains(";localcacheduser;") }),
@@ -43,7 +56,8 @@ struct OpenDirectoryLocalAccountService: LocalAccountService {
         try LocalAccountPolicy.validate(username: username)
         let path = LocalAccountPolicy.localNode
         let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
-                    kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID] as CFArray
+                    kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
+                    kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory] as CFArray
         guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
               let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
               ODNodeGetName(node)?.takeUnretainedValue() as String? == path else {
