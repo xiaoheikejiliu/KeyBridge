@@ -78,13 +78,42 @@ final class MDMHealthReporterTests: XCTestCase {
         }
     }
 
+    func testCombiningMarkAfterSeparatorDoesNotHideSymlinkComponent() throws {
+        try withTemporaryDirectory { directory in
+            let fm = FileManager.default
+            let actual = directory.appendingPathComponent("actual", isDirectory: true)
+            let alias = directory.appendingPathComponent("alias", isDirectory: true)
+            let component = "\u{0301}child"
+            let realParent = actual.appendingPathComponent(component, isDirectory: true)
+            try fm.createDirectory(at: realParent, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: alias, withDestinationURL: actual)
+
+            let target = realParent.appendingPathComponent("health.json")
+            let redirected = alias.appendingPathComponent(component, isDirectory: true).appendingPathComponent("health.json")
+            XCTAssertTrue(redirected.path.hasSuffix("alias/\u{0301}child/health.json"))
+            let original = try healthySnapshot()
+            try MDMHealthReporter(destination: target).write(original)
+            let update = try healthySnapshot(passwordDaysRemaining: 11)
+            XCTAssertThrowsError(try MDMHealthReporter(destination: redirected).write(update)) {
+                XCTAssertEqual($0 as? MDMHealthFileError, .symbolicLink)
+            }
+            XCTAssertThrowsError(try MDMExtensionAttribute.read(from: redirected)) {
+                XCTAssertEqual($0 as? MDMHealthFileError, .symbolicLink)
+            }
+            XCTAssertEqual(try MDMExtensionAttribute.read(from: target), original)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: realParent.path), ["health.json"])
+        }
+    }
+
     func testRenameFailureCleansStagedFileAndPreservesPreviousSnapshot() throws {
         try withTemporaryDirectory { directory in
             let destination = directory.appendingPathComponent("health.json")
             let original = try healthySnapshot()
             let update = try healthySnapshot(passwordDaysRemaining: 11)
             try MDMHealthReporter(destination: destination).write(original)
-            let reporter = MDMHealthReporter(destination: destination) { dir, staged, _ in
+            let reporter = MDMHealthReporter(destination: destination, synchronizeDirectory: { _ in
+                XCTFail("Directory sync must not run after a failed rename")
+            }) { dir, staged, _ in
                 var info = stat()
                 XCTAssertEqual(fstatat(dir, staged, &info, AT_SYMLINK_NOFOLLOW), 0)
                 XCTAssertGreaterThan(info.st_size, 0)
@@ -94,6 +123,30 @@ final class MDMHealthReporterTests: XCTestCase {
                 XCTAssertEqual($0 as? MDMHealthFileError, .ioFailure(.replace))
             }
             XCTAssertEqual(try MDMExtensionAttribute.read(from: destination), original)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["health.json"])
+        }
+    }
+
+    func testDirectorySyncRunsAfterRenameAndReportsDurabilityFailure() throws {
+        try withTemporaryDirectory { directory in
+            let destination = directory.appendingPathComponent("health.json")
+            let original = try healthySnapshot()
+            let update = try healthySnapshot(passwordDaysRemaining: 11)
+            try MDMHealthReporter(destination: destination).write(original)
+            let reporter = MDMHealthReporter(destination: destination, synchronizeDirectory: { dir in
+                var info = stat()
+                XCTAssertEqual(fstat(dir, &info), 0)
+                XCTAssertEqual(info.st_mode & S_IFMT, S_IFDIR)
+                XCTAssertEqual(fstatat(dir, "health.json", &info, AT_SYMLINK_NOFOLLOW), 0)
+                let visible = try MDMExtensionAttribute.read(from: destination)
+                XCTAssertEqual(visible, update)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["health.json"])
+                throw MDMHealthFileError.ioFailure(.synchronizeDirectory)
+            })
+            XCTAssertThrowsError(try reporter.write(update)) {
+                XCTAssertEqual($0 as? MDMHealthFileError, .ioFailure(.synchronizeDirectory))
+            }
+            XCTAssertEqual(try MDMExtensionAttribute.read(from: destination), update)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["health.json"])
         }
     }

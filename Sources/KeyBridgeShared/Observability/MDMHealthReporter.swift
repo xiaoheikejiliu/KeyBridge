@@ -5,20 +5,28 @@ public struct MDMHealthReporter: Sendable {
     public static let defaultURL = URL(fileURLWithPath: "/Library/Application Support/KeyBridge/health.json")
 
     public let destination: URL
+    private let synchronizeDirectory: @Sendable (Int32) throws -> Void
     private let replace: @Sendable (Int32, String, String) throws -> Void
 
     public init(destination: URL = Self.defaultURL) {
-        self.init(destination: destination, replace: Self.rename)
+        self.init(destination: destination, synchronizeDirectory: Self.syncDirectory, replace: Self.rename)
     }
 
-    // Failure injection at the actual publication step, after the file has been staged.
-    init(destination: URL, replace: @escaping @Sendable (Int32, String, String) throws -> Void) {
+    // Inject failures in publication or the subsequent directory sync.
+    init(
+        destination: URL,
+        synchronizeDirectory: @escaping @Sendable (Int32) throws -> Void = Self.syncDirectory,
+        replace: @escaping @Sendable (Int32, String, String) throws -> Void = Self.rename
+    ) {
         self.destination = destination
+        self.synchronizeDirectory = synchronizeDirectory
         self.replace = replace
     }
 
     /// Publishes JSON by default. The installer must provision the parent directory; this
     /// writer never creates directories. Only trusted writers may modify that directory.
+    /// `.ioFailure(.synchronizeDirectory)` means the replacement is visible, but its
+    /// durability could not be confirmed.
     public func write(_ snapshot: MDMHealthSnapshot, as format: MDMHealthFormat = .json) throws {
         let data = try snapshot.encoded(as: format)
         try MDMHealthFile.withParent(of: destination) { dir, name in
@@ -46,15 +54,24 @@ public struct MDMHealthReporter: Sendable {
             }
             // Explicit permissions, independent of umask. Only the owner can write.
             guard fchmod(file, 0o644) == 0 else { throw MDMHealthFileError.ioFailure(.permissions) }
-            while fsync(file) != 0 {
-                if errno != EINTR { throw MDMHealthFileError.ioFailure(.synchronize) }
-            }
+            try Self.sync(file, operation: .synchronize)
 
             try Self.checkDestination(in: dir, name: name)
             // renameat replaces the directory entry; it cannot follow a symlink target,
             // even if the name changes between the last check and the rename.
             try replace(dir, temporaryName, name)
             published = true
+            try synchronizeDirectory(dir)
+        }
+    }
+
+    private static func syncDirectory(_ dir: Int32) throws {
+        try sync(dir, operation: .synchronizeDirectory)
+    }
+
+    private static func sync(_ fd: Int32, operation: MDMHealthFileError.Operation) throws {
+        while fsync(fd) != 0 {
+            if errno != EINTR { throw MDMHealthFileError.ioFailure(operation) }
         }
     }
 

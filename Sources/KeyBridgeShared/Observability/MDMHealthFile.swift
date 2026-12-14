@@ -3,7 +3,7 @@ import Foundation
 
 public enum MDMHealthFileError: Error, Equatable, Sendable {
     public enum Operation: Equatable, Sendable {
-        case openDirectory, inspect, open, create, write, permissions, synchronize, replace, read
+        case openDirectory, inspect, open, create, write, permissions, synchronize, replace, synchronizeDirectory, read
     }
 
     case invalidPath, symbolicLink, notRegularFile, tooLarge
@@ -15,13 +15,21 @@ enum MDMHealthFile {
     static let maximumBytes = 8_192
 
     static func withParent<T>(of url: URL, _ body: (Int32, String) throws -> T) throws -> T {
-        let path = url.path
-        var components = path.split(separator: "/").map(String.init)
-        guard url.isFileURL, url.host == nil || url.host == "localhost", path.hasPrefix("/"),
-              !url.hasDirectoryPath, !path.utf8.contains(0), !components.isEmpty,
-              components.allSatisfy({ $0 != "." && $0 != ".." }) else {
+        let path = url.path.utf8
+        let slash = UInt8(ascii: "/")
+        guard url.isFileURL, url.host == nil || url.host == "localhost", path.first == slash,
+              !url.hasDirectoryPath else {
             throw MDMHealthFileError.invalidPath
         }
+        // POSIX recognizes slash by byte, even when Swift groups it with a combining mark.
+        var components = try path.split(separator: slash).map { bytes in
+            let name = String(decoding: bytes, as: UTF8.self)
+            guard !bytes.contains(0), !bytes.contains(slash), name != ".", name != ".." else {
+                throw MDMHealthFileError.invalidPath
+            }
+            return name
+        }
+        guard !components.isEmpty else { throw MDMHealthFileError.invalidPath }
         // macOS exposes these system aliases (including in temporaryDirectory). Open their
         // canonical locations directly; never follow arbitrary symlinks below them.
         if components.count > 1, components.first == "var" || components.first == "tmp" {
