@@ -1,6 +1,8 @@
 #include <Security/AuthorizationPlugin.h>
 #include <Security/SecBase.h>
 #include <stdlib.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 
 extern int32_t KeyBridgeMatchesMechanism(const char *identifier);
 
@@ -13,6 +15,7 @@ typedef struct {
 typedef struct {
     Plugin callbacks;
     AuthorizationEngineRef engine;
+    atomic_bool finished;
 } Mechanism;
 
 static OSStatus destroyPlugin(AuthorizationPluginRef plugin) {
@@ -22,25 +25,29 @@ static OSStatus destroyPlugin(AuthorizationPluginRef plugin) {
 
 static OSStatus createMechanism(AuthorizationPluginRef plugin, AuthorizationEngineRef engine,
                                 AuthorizationMechanismId identifier, AuthorizationMechanismRef *output) {
+    if (!output) return errSecParam;
     *output = NULL;
-    if (!KeyBridgeMatchesMechanism(identifier)) return errSecParam;
+    if (!plugin || !engine || !identifier || !KeyBridgeMatchesMechanism(identifier)) return errSecParam;
     Mechanism *mechanism = malloc(sizeof(*mechanism));
     if (!mechanism) return errSecAllocate;
     mechanism->callbacks = *(const Plugin *)plugin;
     mechanism->engine = engine;
+    atomic_init(&mechanism->finished, false);
     *output = mechanism;
     return errSecSuccess;
 }
 
 static OSStatus invoke(AuthorizationMechanismRef ref) {
-    // 每次 Invoke 都同步提交一次，无网络、UI 或待取消任务。仍由下游验证本地密码。
-    const Mechanism *mechanism = ref;
+    // 无待落地意图：同步放行；重复 invoke 或已 deactivate 均不重发结果。
+    Mechanism *mechanism = ref;
+    if (atomic_exchange(&mechanism->finished, true)) return errSecSuccess;
     return mechanism->callbacks.result(mechanism->engine, kAuthorizationResultAllow);
 }
 
 static OSStatus deactivate(AuthorizationMechanismRef ref) {
     // 没有挂起结果；重复 SetResult 会破坏系统回调契约。
-    const Mechanism *mechanism = ref;
+    Mechanism *mechanism = ref;
+    atomic_store(&mechanism->finished, true);
     return mechanism->callbacks.deactivated(mechanism->engine);
 }
 
@@ -61,8 +68,10 @@ static const AuthorizationPluginInterface interface = {
 __attribute__((visibility("default")))
 OSStatus AuthorizationPluginCreate(const AuthorizationCallbacks *callbacks, AuthorizationPluginRef *output,
                                    const AuthorizationPluginInterface **outInterface) {
+    if (!output || !outInterface) return errSecParam;
     *output = NULL;
     *outInterface = NULL;
+    if (!callbacks || !callbacks->SetResult || !callbacks->DidDeactivate) return errSecParam;
     Plugin *plugin = malloc(sizeof(*plugin));
     if (!plugin) return errSecAllocate;
     plugin->result = callbacks->SetResult;
