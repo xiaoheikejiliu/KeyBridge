@@ -1,0 +1,14 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+prev=""
+op=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then op="$arg"; fi
+  prev="$arg"
+done
+case "$op" in
+  checkmember|read)
+    exec /usr/sbin/dseditgroup "$@"
+    ;;
+esac
+kb_guard_block dseditgroup "$@"

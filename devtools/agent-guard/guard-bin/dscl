@@ -1,0 +1,17 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+has_read=0
+for arg in "$@"; do
+  case "$arg" in
+    -create|-delete|-append|-merge|-change|-changei|-passwd|-authonly|-createpl|-deletepl|-changepl|-changepli|-appendpl|-mergepl|-set|-interactive)
+      kb_guard_block dscl "$@"
+      ;;
+    -read|-readall|-readpl|-list|-search|-exists|-h|--help)
+      has_read=1
+      ;;
+  esac
+done
+if [ "$has_read" -eq 1 ]; then
+  exec /usr/bin/dscl "$@"
+fi
+kb_guard_block dscl "$@"

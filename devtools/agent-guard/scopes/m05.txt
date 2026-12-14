@@ -1,0 +1,5 @@
+# pi-m05（Wave 2，M04+M06 合入后启动）：M05 菜单栏代理
+^Sources/KeyBridgeAgent/
+^Sources/KeyBridgeShared/Agent/
+^Tests/KeyBridgeSharedTests/Agent/
+^Packaging/com\.keybridge\.agent\.plist$

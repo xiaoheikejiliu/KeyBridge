@@ -1,0 +1,5 @@
+# pi-m04（L2）：M04 AD 密码策略巡检 + CLDAPShim
+^Sources/KeyBridgeShared/Directory/
+^Sources/CLDAPShim/
+^Tests/KeyBridgeSharedTests/Directory/
+^Tests/KeyBridgeSharedTests/Skeleton/LDAPLinkTests\.swift$

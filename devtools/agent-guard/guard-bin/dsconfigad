@@ -1,0 +1,8 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+if [ "$#" -eq 1 ] && [ "$1" = "-show" ]; then
+  exec /usr/sbin/dsconfigad "$@"
+elif [ "$#" -eq 2 ] && [ "$1" = "-show" ] && [ "$2" = "-xml" ]; then
+  exec /usr/sbin/dsconfigad "$@"
+fi
+kb_guard_block dsconfigad "$@"

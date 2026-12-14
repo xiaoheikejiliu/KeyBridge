@@ -1,0 +1,5 @@
+#!/bin/bash
+if [ "${KB_ALLOW_PUSH:-0}" != "1" ]; then
+  echo "✗ [pre-push] 禁止自动 git push。需要由用户确认后，由协调者显式设置 KB_ALLOW_PUSH=1 执行。"
+  exit 1
+fi

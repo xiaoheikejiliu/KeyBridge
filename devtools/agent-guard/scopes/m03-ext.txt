@@ -1,0 +1,6 @@
+# pi-m03-ext（L2）：M03 遗留增强（固定 KDC 路由一致性 + 改密超时对账）
+^Sources/KeyBridgeShared/Kerberos/
+^Sources/KeyBridgeShared/Config/
+^Tests/KeyBridgeSharedTests/Kerberos/
+^Tests/KeyBridgeSharedTests/Config/
+^Profiles/

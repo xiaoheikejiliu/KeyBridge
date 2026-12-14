@@ -1,0 +1,4 @@
+# pi-m01（L1 先交草案，批准提权 L2 后使用此 scope）：M01 退域与无损迁移 CLI
+^Sources/KeyBridgeShared/Migration/
+^Sources/KeyBridgeMigrator/
+^Tests/KeyBridgeSharedTests/Migration/

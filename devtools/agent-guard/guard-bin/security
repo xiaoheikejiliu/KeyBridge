@@ -1,0 +1,13 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+case "${1:-}" in
+  find-certificate|find-identity|verify-cert|cms|dump-trust-settings|default-keychain|list-keychains|show-keychain-info|help|-h)
+    exec /usr/bin/security "$@"
+    ;;
+  authorizationdb)
+    if [ "${2:-}" = "read" ]; then
+      exec /usr/bin/security "$@"
+    fi
+    ;;
+esac
+kb_guard_block security "$@"

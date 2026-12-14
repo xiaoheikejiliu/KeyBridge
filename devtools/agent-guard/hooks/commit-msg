@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+import re
+import sys
+from pathlib import Path
+
+msg_file = Path(sys.argv[1])
+first_line = msg_file.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+
+if first_line.startswith(("Merge ", "Revert ")):
+    sys.exit(0)
+
+rx = re.compile(r"^(feat|fix|test|build|chore|docs|refactor|ci)(\([a-z0-9-]+\))?: .+[\u4e00-\u9fa5]")
+if not rx.match(first_line):
+    print("✗ [commit-msg] 提交信息不合规范：")
+    print(f"  当前：{first_line}")
+    print("  要求：<type>(<scope>): <中文描述>，type ∈ feat|fix|test|build|chore|docs|refactor|ci")
+    sys.exit(1)

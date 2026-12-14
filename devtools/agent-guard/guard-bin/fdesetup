@@ -1,0 +1,8 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+case "${1:-}" in
+  status|isactive|list|haspersonalrecoverykey|hasinstitutionalrecoverykey|version|help|-h|--help)
+    exec /usr/bin/fdesetup "$@"
+    ;;
+esac
+kb_guard_block fdesetup "$@"

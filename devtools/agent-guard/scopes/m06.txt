@@ -1,0 +1,5 @@
+# pi-m06（L2）：M06 特权守护服务与 XPC 通道
+^Sources/KeyBridgeShared/XPC/
+^Sources/KeyBridgeDaemon/
+^Packaging/com\.keybridge\.daemon\.plist$
+^Tests/KeyBridgeSharedTests/XPC/

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KeyBridge Worker Delivery Report",
+  "type": "object",
+  "required": ["agent", "status", "branch", "head", "evidence", "summary", "api_summary", "open_questions"],
+  "additionalProperties": false,
+  "properties": {
+    "agent": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["DONE", "BLOCKED"] },
+    "branch": { "type": "string", "minLength": 1 },
+    "head": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "evidence": { "type": "string", "description": "相对 worktree 根路径的 verify.json 路径" },
+    "summary": { "type": "string", "minLength": 1 },
+    "api_summary": { "type": "string" },
+    "open_questions": { "type": "array", "items": { "type": "string" } }
+  }
+}

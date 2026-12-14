@@ -1,0 +1,4 @@
+# 运行时自检清单：格式 `<required|optional> <TargetProductName> [args...]`
+# M06 / M01 合并到 main 后可将对应条目升为 required
+optional KeyBridgeDaemon --self-test
+optional KeyBridgeMigrator scan

@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+GUARD_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+AGENT="$(git config --get kb.agent || true)"
+
+if [ "$BRANCH" = "main" ] && [ "${KB_ALLOW_MAIN:-0}" != "1" ]; then
+  echo "✗ [pre-commit] 禁止直接向 main 分支提交。请在独立 worktree 分支开发；协调者合并/维护门禁时显式设置 KB_ALLOW_MAIN=1。"
+  exit 1
+fi
+
+STAGED="$(git diff --cached --name-only --no-renames)"
+if printf '%s\n' "$STAGED" | grep -qE '^(\.kb-evidence/|[^/]+\.jpeg$)'; then
+  echo "✗ [pre-commit] 禁止提交 .kb-evidence/ 或仓库根目录的 .jpeg 素材文件："
+  printf '%s\n' "$STAGED" | grep -E '^(\.kb-evidence/|[^/]+\.jpeg$)' | sed 's/^/  /'
+  exit 1
+fi
+
+if [ -n "$AGENT" ] && [ "$AGENT" != "coordinator" ]; then
+  if printf '%s\n' "$STAGED" | grep -qE '^devtools/'; then
+    echo "✗ [pre-commit] 禁止 worker ($AGENT) 修改门禁脚本 devtools/。"
+    exit 1
+  fi
+  SCOPE="$GUARD_DIR/scopes/$AGENT.txt"
+  if [ ! -f "$SCOPE" ]; then
+    echo "✗ [pre-commit] 找不到 scope 文件：$SCOPE"
+    exit 1
+  fi
+  "$GUARD_DIR/kb-scope.sh" --staged "$SCOPE"
+fi
+
+python3 "$GUARD_DIR/kb-lint.py" --staged

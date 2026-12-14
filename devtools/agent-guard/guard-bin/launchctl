@@ -1,0 +1,8 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+case "${1:-}" in
+  list|print|print-disabled|version|help|-h|--help)
+    exec /bin/launchctl "$@"
+    ;;
+esac
+kb_guard_block launchctl "$@"

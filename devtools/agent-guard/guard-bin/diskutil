@@ -1,0 +1,15 @@
+#!/bin/bash
+source "$(cd "$(dirname "$0")/.." && pwd)/_guard_lib.sh"
+case "${1:-}" in
+  list|info)
+    exec /usr/sbin/diskutil "$@"
+    ;;
+  apfs)
+    case "${2:-}" in
+      list|listUsers|listCryptoUsers)
+        exec /usr/sbin/diskutil "$@"
+        ;;
+    esac
+    ;;
+esac
+kb_guard_block diskutil "$@"
