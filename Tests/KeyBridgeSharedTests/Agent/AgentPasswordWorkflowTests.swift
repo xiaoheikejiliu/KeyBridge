@@ -2,7 +2,7 @@ import KeyBridgeShared
 import XCTest
 
 private actor Trace: KerberosClient, AgentDaemonService, LoginKeychainService {
-    enum Scenario { case success, oldAccepted, newAccepted, uncertain, denied, daemonError, keychainError, cancelAfterAD, cancelAfterDaemon }
+    enum Scenario { case success, oldAccepted, newAccepted, uncertain, denied, daemonError, vaultError, keychainError, cancelAfterAD, cancelAfterDaemon }
     private let scenario: Scenario
     private var calls: [String] = []
     private var buffers: [SecureBuffer] = []
@@ -41,6 +41,7 @@ private actor Trace: KerberosClient, AgentDaemonService, LoginKeychainService {
         XCTAssertTrue(oldPassword.withUnsafeBytes { $0.first == 1 })
         XCTAssertTrue(newPassword.withUnsafeBytes { $0.first == 2 })
         if scenario == .daemonError { throw KeyBridgeXPCError.timedOut }
+        if scenario == .vaultError { throw KeyBridgeXPCError.fileVaultSyncFailed }
         oldPassword.wipe(); newPassword.wipe()
         if scenario == .cancelAfterDaemon { withUnsafeCurrentTask { $0?.cancel() } }
     }
@@ -105,6 +106,7 @@ final class AgentPasswordWorkflowTests: XCTestCase {
     }
 
     func testPartialSyncAndCancellation() async throws {
+        try await run(.vaultError, expected: .localSyncUnconfirmed(domainChanged: true), calls: ["AD", "daemon"])
         try await run(.daemonError, expected: .localSyncUnconfirmed(domainChanged: true), calls: ["AD", "daemon"])
         try await run(.keychainError, expected: .keychainNotUpdated, calls: ["AD", "daemon", "keychain"])
         try await run(.cancelAfterAD, expected: .localSyncUnconfirmed(domainChanged: true), calls: ["AD"])

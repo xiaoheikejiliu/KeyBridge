@@ -2,7 +2,12 @@ import Foundation
 
 public protocol AgentDaemonService: Sendable {
     func health() async throws -> DaemonHealth
+    func reportAgentHealth(_ report: AgentHealthReport) async throws
     func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws
+}
+
+public extension AgentDaemonService {
+    func reportAgentHealth(_ report: AgentHealthReport) async throws {}
 }
 
 extension DaemonClient: AgentDaemonService {}
@@ -90,6 +95,9 @@ public struct AgentPasswordWorkflow: Sendable {
                 try Task.checkCancellation()
                 try await daemon.syncLocalPassword(username: localUsername, oldPassword: previous, newPassword: next)
             }
+        } catch KeyBridgeXPCError.fileVaultSyncFailed {
+            // OD 已提交，但完整本地同步未确认。记录降级，不重试、不改变 UI 枚举。
+            return .localSyncUnconfirmed(domainChanged: domainChanged)
         } catch {
             // 断连或取消也可能发生在 OD 写入之后，不声称已回滚。
             return .localSyncUnconfirmed(domainChanged: domainChanged)
