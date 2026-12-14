@@ -9,7 +9,7 @@ extern void *KeyBridgeMechanismCreate(const char *identifier,
                                       AuthorizationEngineRef engine,
                                       int32_t hasContextIO);
 extern void KeyBridgeMechanismInvoke(void *handle);
-extern void KeyBridgeMechanismDeactivate(void *handle);
+extern OSStatus KeyBridgeMechanismDeactivate(void *handle);
 extern void KeyBridgeMechanismDestroy(void *handle);
 
 typedef struct {
@@ -58,8 +58,7 @@ static OSStatus invoke(AuthorizationMechanismRef ref) {
 static OSStatus deactivate(AuthorizationMechanismRef ref) {
     if (!ref) return errSecParam;
     Mechanism *mechanism = (Mechanism *)ref;
-    KeyBridgeMechanismDeactivate(mechanism->swiftHandle);
-    return mechanism->callbacks.DidDeactivate(mechanism->engine);
+    return KeyBridgeMechanismDeactivate(mechanism->swiftHandle);
 }
 
 static OSStatus destroyMechanism(AuthorizationMechanismRef ref) {

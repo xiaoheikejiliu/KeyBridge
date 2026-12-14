@@ -47,13 +47,12 @@ import os
             if let readManagedSnapshot {
                 let uid = effectiveUID?() ?? s.lastEUID
                 let fresh = readManagedSnapshot()
+                // 瞬时读取失败仅拒绝本次写入，不永久覆盖缓存导致恢复后无回调重启。
                 guard permits(fresh, euid: uid) else {
-                    s.enabled = false
                     throw AuthDBCommandRunner.Failure.unauthorized
                 }
             } else {
                 guard s.lastEUID == 0, authorized() else {
-                    s.enabled = false
                     throw AuthDBCommandRunner.Failure.unauthorized
                 }
             }

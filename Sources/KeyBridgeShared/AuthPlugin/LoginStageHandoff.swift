@@ -9,6 +9,7 @@ public enum LoginEngineHintKey {
     public static let oldCredential = "com.keybridge.auth.old-credential"
     public static let environmentUsername = "username"
     public static let environmentPassword = "password"
+    public static let maxIntentBytes = 1024
 }
 
 /// 抽象 Apple AuthorizationCallbacks 的最小 I/O 边界，便于脱离 SecurityAgent/authorizationhost 做完整隔离测试。
@@ -20,7 +21,37 @@ public protocol LoginEngineIO: Sendable {
     func readHintSecret(key: String) throws -> SecureBuffer?
     func writeHintSecret(key: String, secret: SecureBuffer) throws
     @discardableResult func clearHint(key: String) -> Bool
+    /// 在单一原子边界内写入全部交接 Hint 并提交 SetResult(.allow)；任一步骤或截止失败立即清零 Hint 并返回 false。
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool
     func setResult(_ result: LoginResult)
+}
+
+public extension LoginEngineIO {
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool {
+        guard DispatchTime.now() < deadline, !Task.isCancelled else { return false }
+        do {
+            if let oldSecret {
+                guard oldSecret.validSyncInput else { return false }
+                try writeHintSecret(key: LoginEngineHintKey.oldCredential, secret: oldSecret)
+            }
+            guard DispatchTime.now() < deadline, !Task.isCancelled else {
+                _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                return false
+            }
+            try writeHintData(key: LoginEngineHintKey.stageIntent, data: intentData)
+            guard DispatchTime.now() < deadline, !Task.isCancelled else {
+                _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                _ = clearHint(key: LoginEngineHintKey.stageIntent)
+                return false
+            }
+            setResult(.allow)
+            return true
+        } catch {
+            _ = clearHint(key: LoginEngineHintKey.oldCredential)
+            _ = clearHint(key: LoginEngineHintKey.stageIntent)
+            return false
+        }
+    }
 }
 
 public enum LoginOldPasswordChoice: Sendable {
@@ -136,7 +167,7 @@ public struct LoginStageController: Sendable {
     private let isLocalAdmin: @Sendable (String) -> Bool
     private let localSnapshot: @Sendable () throws -> JITLocalSnapshot
     private let jitBackend: LoginJITBackend
-    private let syncBackend: LoginSyncBackend
+    private let makeSyncBackend: @Sendable (LoginWriteWindow) -> LoginSyncBackend
     private let authorizeJIT: @Sendable (JITAccountPlan) -> JITWriteAuthorization?
     private let resetPolicy: KeychainResetPolicy
     private let effectiveUID: @Sendable () -> uid_t
@@ -178,11 +209,13 @@ public struct LoginStageController: Sendable {
             localSnapshot: { try LocalDirectoryInspector.localSnapshot() },
             jitBackend: LoginJITBackend(runner: SystemJITCommandRunner(), directory: JITOpenDirectory(),
                                         effectiveUID: { geteuid() }, lane: LoginJITBackend.sharedLane),
-            syncBackend: LoginSyncBackend(verifier: OpenDirectoryPasswordVerifier(),
-                                          updater: RootWindowedLocalUpdater(),
-                                          keychain: PrivilegedUserKeychainAdapter(),
-                                          fileVault: SystemFileVaultVerifier(refresher: nil),
-                                          resetPolicy: resetPolicy),
+            makeSyncBackend: { window in
+                LoginSyncBackend(verifier: OpenDirectoryPasswordVerifier(),
+                                 updater: RootWindowedLocalUpdater(),
+                                 keychain: PrivilegedUserKeychainAdapter(beforeCommit: { (try? window.check()) != nil }),
+                                 fileVault: SystemFileVaultVerifier(refresher: nil),
+                                 resetPolicy: resetPolicy)
+            },
             authorizeJIT: { JITWriteAuthorization.acquireForAuthPlugin(for: $0) },
             resetPolicy: resetPolicy,
             effectiveUID: { geteuid() },
@@ -198,7 +231,7 @@ public struct LoginStageController: Sendable {
          isLocalAdmin: @escaping @Sendable (String) -> Bool,
          localSnapshot: @escaping @Sendable () throws -> JITLocalSnapshot,
          jitBackend: LoginJITBackend,
-         syncBackend: LoginSyncBackend,
+         makeSyncBackend: @escaping @Sendable (LoginWriteWindow) -> LoginSyncBackend,
          authorizeJIT: @escaping @Sendable (JITAccountPlan) -> JITWriteAuthorization?,
          resetPolicy: KeychainResetPolicy = .deny,
          effectiveUID: @escaping @Sendable () -> uid_t = { geteuid() },
@@ -211,7 +244,7 @@ public struct LoginStageController: Sendable {
         self.isLocalAdmin = isLocalAdmin
         self.localSnapshot = localSnapshot
         self.jitBackend = jitBackend
-        self.syncBackend = syncBackend
+        self.makeSyncBackend = makeSyncBackend
         self.authorizeJIT = authorizeJIT
         self.resetPolicy = resetPolicy
         self.effectiveUID = effectiveUID
@@ -229,16 +262,15 @@ public struct LoginStageController: Sendable {
         var secret: SecureBuffer?
         defer {
             secret?.wipe()
-            if Task.isCancelled {
-                handoffCommitted = false
-                result = .allow
-                event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
-            }
             if !handoffCommitted {
+                if Task.isCancelled {
+                    result = .allow
+                    event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
+                }
                 _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
                 _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+                io.setResult(result)
             }
-            io.setResult(result)
             audit.record(event)
         }
 
@@ -399,23 +431,8 @@ public struct LoginStageController: Sendable {
 
     private func commitHandoff(_ pending: PendingHandoff, to io: any LoginEngineIO, budget: LoginBudget) -> Bool {
         guard !budget.expired, !Task.isCancelled else { return false }
-        do {
-            if let oldSecret = pending.oldSecret {
-                guard oldSecret.validSyncInput else { return false }
-                try io.writeHintSecret(key: LoginEngineHintKey.oldCredential, secret: oldSecret)
-            }
-            let encoded = try pending.intent.encode()
-            guard !budget.expired, !Task.isCancelled else {
-                _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
-                return false
-            }
-            try io.writeHintData(key: LoginEngineHintKey.stageIntent, data: encoded)
-            return true
-        } catch {
-            _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
-            _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
-            return false
-        }
+        guard let encoded = try? pending.intent.encode() else { return false }
+        return io.commitHandoffAndAllow(intentData: encoded, oldSecret: pending.oldSecret, deadline: budget.deadline)
     }
 
     private func evaluateLogin(username: String, realm: String, secret: SecureBuffer,
@@ -636,7 +653,7 @@ public struct LoginStageController: Sendable {
             let oldCopy = try oldSecret.map(buffers.copy)
             defer { if let oldCopy { buffers.release(oldCopy) } }
 
-            let coordinator = syncBackend.coordinator(window: window)
+            let coordinator = makeSyncBackend(window).coordinator(window: window)
             let outcome = await coordinator.synchronize(username: username, newPassword: nextCopy,
                                                         oldPassword: oldCopy, forgottenKeychainPassword: archive)
             if outcome.odStatus == .inSync {
@@ -676,27 +693,36 @@ public struct LoginStageController: Sendable {
     }
 }
 
-/// 供 root authorizationhost 使用的本地 OpenDirectory 更新器：在实际 OD 改密前再次复核写入窗口并返回被修改记录的真实原始 GUID。
+/// 供 root authorizationhost 使用的本地 OpenDirectory 更新器：单次查询锁定同一 ODRecordRef 与非空原始 GUID，
+/// 在 ODRecordChangePassword 真实提交点前再次复核写入窗口，杜绝二次查询漂移与超时写入。
 private struct RootWindowedLocalUpdater: LoginLocalUpdater {
-    private let accounts = OpenDirectoryLocalAccountService()
-
     func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer,
                 window: LoginWriteWindow) async throws(LocalUpdateError) -> UUID? {
         defer { oldPassword?.wipe(); newPassword.wipe() }
         guard let oldPassword else { throw .oldPasswordRequired }
         guard (try? window.check()) != nil else { throw .timedOut }
-        let euid = geteuid()
-        guard euid == 0 else { throw .rejected }
+        guard geteuid() == 0 else { throw .rejected }
+        let account: SyncAccount
         do {
-            // 先预检记录并复核截止时间，再进入不可逆 OD 改密。
-            var verifiedGUID: UUID?
-            try accounts.withAuthorizedGUID(username: username, callerUID: euid) { verifiedGUID = $0 }
-            guard (try? window.check()) != nil else { throw LocalUpdateError.timedOut }
-            var committedGUID: UUID?
-            try accounts.changePassword(username: username, callerUID: euid,
-                                        oldPassword: oldPassword, newPassword: newPassword) { committedGUID = $0 }
-            guard committedGUID != nil, committedGUID == verifiedGUID else { return nil }
-            return committedGUID
+            guard let found = try SyncAccount.lookup(username), found.guid != nil else { throw LocalUpdateError.rejected }
+            account = found
+        } catch let error as LocalUpdateError {
+            throw error
+        } catch {
+            throw .rejected
+        }
+        guard (try? window.check()) != nil else { throw .timedOut }
+        do {
+            try oldPassword.withConsumedPassword { oldValue in
+                try newPassword.withConsumedPassword { newValue in
+                    guard (try? window.check()) != nil else { throw LocalUpdateError.timedOut }
+                    var failure: Unmanaged<CFError>?
+                    let ok = ODRecordChangePassword(account.record, oldValue, newValue, &failure)
+                    if let failure { failure.release() }
+                    guard ok else { throw LocalUpdateError.rejected }
+                }
+            }
+            return account.guid
         } catch let error as LocalUpdateError {
             throw error
         } catch {

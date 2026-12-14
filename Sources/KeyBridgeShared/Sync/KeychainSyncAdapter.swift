@@ -103,6 +103,7 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
     private let effectiveUID: @Sendable () -> uid_t
     private let switchIdentity: @Sendable (uid_t, gid_t) -> Int32
     private let restoreIdentity: @Sendable () -> Int32
+    private let beforeCommit: @Sendable () -> Bool
     private let lookupAccount: @Sendable (String) -> (uid: uid_t, gid: gid_t, home: String)?
     private let executeInContext: @Sendable (String, uid_t, String, @Sendable (KeychainDirectory, String, stat) throws(KeychainSyncError) -> Void) throws(KeychainSyncError) -> Void
 
@@ -110,11 +111,12 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
     private static let kauthUIDNone: uid_t = ~uid_t(0) - 100
     private static let kauthGIDNone: gid_t = ~gid_t(0) - 100
 
-    public init() {
+    public init(beforeCommit: @escaping @Sendable () -> Bool = { true }) {
         self.init(
             effectiveUID: { geteuid() },
             switchIdentity: { pthread_setugid_np($0, $1) },
             restoreIdentity: { pthread_setugid_np(Self.kauthUIDNone, Self.kauthGIDNone) },
+            beforeCommit: beforeCommit,
             lookupAccount: { username in
                 guard let account = try? SyncAccount.lookup(username) else { return nil }
                 return (account.uid, account.gid, account.home)
@@ -133,6 +135,7 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
     init(effectiveUID: @escaping @Sendable () -> uid_t,
          switchIdentity: @escaping @Sendable (uid_t, gid_t) -> Int32,
          restoreIdentity: @escaping @Sendable () -> Int32,
+         beforeCommit: @escaping @Sendable () -> Bool = { true },
          lookupAccount: @escaping @Sendable (String) -> (uid: uid_t, gid: gid_t, home: String)? = { username in
              guard let account = try? SyncAccount.lookup(username) else { return nil }
              return (account.uid, account.gid, account.home)
@@ -148,6 +151,7 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
         self.effectiveUID = effectiveUID
         self.switchIdentity = switchIdentity
         self.restoreIdentity = restoreIdentity
+        self.beforeCommit = beforeCommit
         self.lookupAccount = lookupAccount
         self.executeInContext = executeInContext
     }
@@ -155,7 +159,9 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
     public func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { oldPassword.wipe(); newPassword.wipe() }
         guard oldPassword !== newPassword, oldPassword.validSyncInput, newPassword.validSyncInput else { throw .invalidInput }
+        let check = beforeCommit
         try withTargetUser(username) { (directory, parent, original) throws(KeychainSyncError) in
+            guard check() else { throw .unavailable }
             try LoginKeychainAdapter.reencryptOpened(directory: directory, parent: parent, original: original,
                                                      oldPassword: oldPassword, newPassword: newPassword)
         }
@@ -164,7 +170,9 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
     public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { newPassword.wipe() }
         guard newPassword.validSyncInput else { throw .invalidInput }
+        let check = beforeCommit
         try withTargetUser(username) { (directory, parent, original) throws(KeychainSyncError) in
+            guard check() else { throw .unavailable }
             try LoginKeychainAdapter.archiveAndRebuildOpened(directory: directory, parent: parent, original: original,
                                                              newPassword: newPassword)
         }
@@ -178,14 +186,17 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
 
     private func withTargetUser(_ username: String,
                                 body: @escaping @Sendable (KeychainDirectory, String, stat) throws(KeychainSyncError) -> Void) throws(KeychainSyncError) {
+        guard beforeCommit() else { throw .unavailable }
         guard effectiveUID() == 0, let account = lookupAccount(username), account.uid >= 501, account.gid > 0 else {
             throw .wrongUserContext
         }
         // 在独立一次性 POSIX 线程中切换凭据并退出销毁，彻底避免污染 authorizationhost 共享线程池。
-        let job = ThreadJob { [effectiveUID, switchIdentity, restoreIdentity, executeInContext] in
+        let job = ThreadJob { [effectiveUID, switchIdentity, restoreIdentity, beforeCommit, executeInContext] in
+            guard beforeCommit() else { return .failure(.unavailable) }
             guard switchIdentity(account.uid, account.gid) == 0 else { return .failure(.wrongUserContext) }
             let outcome: Result<Void, KeychainSyncError>
             do {
+                guard beforeCommit() else { throw KeychainSyncError.unavailable }
                 try executeInContext(username, account.uid, account.home, body)
                 outcome = .success(())
             } catch let error as KeychainSyncError {
@@ -211,7 +222,7 @@ public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
             Unmanaged<ThreadJob>.fromOpaque(opaque).release()
             throw .unavailable
         }
-        _ = pthread_join(thread, nil)
+        guard pthread_join(thread, nil) == 0 else { throw .unavailable }
         switch job.result {
         case .success: return
         case .failure(let error): throw error

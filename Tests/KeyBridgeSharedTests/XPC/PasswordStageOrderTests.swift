@@ -79,7 +79,7 @@ final class PasswordStageOrderTests: XCTestCase {
                     XCTAssertEqual(result.keychainStatus, .reencrypted)
                     XCTAssertEqual(result.fileVaultStatus, .identityUnknown)
                 }
-                XCTAssertEqual(session.calls.withLock { $0 }, ["OD", "Keychain", "FileVault"])
+                XCTAssertEqual(session.calls.withLock { $0 }, agent ? ["OD", "Keychain", "FileVault"] : ["OD", "Keychain"])
                 for buffer in [old, new] { XCTAssertTrue(buffer.withUnsafeBytes { $0.allSatisfy { $0 == 0 } }) }
             }
         }

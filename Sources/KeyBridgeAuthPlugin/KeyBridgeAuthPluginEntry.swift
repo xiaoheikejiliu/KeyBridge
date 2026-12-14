@@ -76,19 +76,28 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         engineLock.unlock()
     }
 
-    func deactivate() {
+    func deactivate() -> OSStatus {
         let running: Task<Void, Never>?
+        let status: OSStatus
         engineLock.lock()
-        if hasContextIO && (mechanism == .apply || !handoffWritten) {
-            clearHintLocked(key: LoginEngineHintKey.oldCredential)
-            clearHintLocked(key: LoginEngineHintKey.stageIntent)
+        if engineActive {
+            if hasContextIO && (mechanism == .apply || !handoffWritten) {
+                clearHintLocked(key: LoginEngineHintKey.oldCredential)
+                clearHintLocked(key: LoginEngineHintKey.stageIntent)
+            }
+            engineActive = false
+            resultCommitted = true
+            running = task
+            task = nil
+            // 在同一 engineLock 临界区内调用 DidDeactivate，确保此后绝无并发或迟到引擎回调。
+            status = callbacksStorage.pointee.DidDeactivate(engine)
+        } else {
+            running = nil
+            status = errSecSuccess
         }
-        engineActive = false
-        resultCommitted = true
-        running = task
-        task = nil
         engineLock.unlock()
         running?.cancel()
+        return status
     }
 
     func destroy() {
@@ -152,7 +161,9 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         let getter = callbacksStorage.pointee.GetHintValue
         var rawValue: UnsafePointer<AuthorizationValue>?
         let status = key.withCString { getter(engine, $0, &rawValue) }
-        guard status == errSecSuccess, let value = rawValue?.pointee, let data = value.data, value.length > 0 else {
+        // 在分配 Data 前就按最大意图长度拦截异常输入（LOW-03）。
+        guard status == errSecSuccess, let value = rawValue?.pointee, let data = value.data,
+              value.length > 0, value.length <= LoginEngineHintKey.maxIntentBytes else {
             return nil
         }
         return Data(bytes: data, count: value.length)
@@ -213,6 +224,47 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         return status == errSecSuccess
     }
 
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive, !resultCommitted,
+              DispatchTime.now() < deadline, !Task.isCancelled else {
+            return false
+        }
+        let setter = callbacksStorage.pointee.SetHintValue
+        if let oldSecret {
+            guard oldSecret.withUnsafeBytes({ !$0.isEmpty && !$0.contains(0) }) else { return false }
+            let secretStatus: OSStatus = oldSecret.withUnsafeBytes { raw in
+                var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
+                return LoginEngineHintKey.oldCredential.withCString { setter(engine, $0, &value) }
+            }
+            guard secretStatus == errSecSuccess else {
+                clearHintLocked(key: LoginEngineHintKey.oldCredential)
+                return false
+            }
+        }
+        let intentStatus: OSStatus = intentData.withUnsafeBytes { raw in
+            var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
+            return LoginEngineHintKey.stageIntent.withCString { setter(engine, $0, &value) }
+        }
+        guard intentStatus == errSecSuccess, DispatchTime.now() < deadline, !Task.isCancelled else {
+            clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.stageIntent)
+            return false
+        }
+        resultCommitted = true
+        let resultStatus = callbacksStorage.pointee.SetResult(engine, .allow)
+        guard resultStatus == errSecSuccess else {
+            clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.stageIntent)
+            handoffWritten = false
+            return false
+        }
+        // 仅在 SetResult(.allow) 返回 errSecSuccess 后才标记交接完成。
+        handoffWritten = true
+        return true
+    }
+
     func setResult(_ result: LoginResult) {
         engineLock.lock()
         defer { engineLock.unlock() }
@@ -246,9 +298,9 @@ func mechanismInvoke(_ opaque: UnsafeMutableRawPointer?) {
 }
 
 @_cdecl("KeyBridgeMechanismDeactivate")
-func mechanismDeactivate(_ opaque: UnsafeMutableRawPointer?) {
-    guard let opaque else { return }
-    Unmanaged<NativeMechanismHandle>.fromOpaque(opaque).takeUnretainedValue().deactivate()
+func mechanismDeactivate(_ opaque: UnsafeMutableRawPointer?) -> OSStatus {
+    guard let opaque else { return errSecParam }
+    return Unmanaged<NativeMechanismHandle>.fromOpaque(opaque).takeUnretainedValue().deactivate()
 }
 
 @_cdecl("KeyBridgeMechanismDestroy")

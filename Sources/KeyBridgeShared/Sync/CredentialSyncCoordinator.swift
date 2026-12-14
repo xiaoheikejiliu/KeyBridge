@@ -165,14 +165,10 @@ public actor CredentialSyncCoordinator {
     }
 
     private func verifyFileVault(username: String, originalGUID: UUID?) -> FileVaultStatus {
-        guard let verifier = fileVault as? any GUIDBoundFileVaultVerifier else {
+        guard let originalGUID, let verifier = fileVault as? any GUIDBoundFileVaultVerifier else {
             return .identityUnknown
         }
-        let vault = verifier.verifyBinding(username: username, originalGUID: originalGUID)
-        if originalGUID == nil && (vault == .membershipVerified || vault == .refreshedAndVerified) {
-            return .identityUnknown
-        }
-        return vault
+        return verifier.verifyBinding(username: username, originalGUID: originalGUID)
     }
 
     private func updateOnce(username: String, new: SecureBuffer, old: SecureBuffer?) async -> (ODStatus, UUID?) {

@@ -218,7 +218,7 @@ final class LoginStageHandoffTests: XCTestCase {
             isLocalAdmin: { _ in false },
             localSnapshot: { JITLocalSnapshot(users: ["bob": 501], usedUIDs: [501], homes: ["/Users/bob"]) },
             jitBackend: jit,
-            syncBackend: sync,
+            makeSyncBackend: { _ in sync },
             authorizeJIT: { JITWriteAuthorization.simulated(for: $0) },
             resetPolicy: resetPolicy,
             effectiveUID: { euid },
@@ -468,5 +468,20 @@ final class LoginStageHandoffTests: XCTestCase {
 
         let plan = JITAccountPlan(shortName: "alice", displayName: "alice", uid: 502, role: .standard)
         XCTAssertNil(JITWriteAuthorization.acquireForAuthPlugin(for: plan))
+
+        // 3) 钥匙串提交前窗口失效必须阻止写入且不调用 executeInContext
+        let windowExpired = PrivilegedUserKeychainAdapter(
+            effectiveUID: { 0 },
+            switchIdentity: { _, _ in XCTFail("窗口已失效不应切换身份"); return 0 },
+            restoreIdentity: { 0 },
+            beforeCommit: { false },
+            lookupAccount: { _ in (uid: 501, gid: 20, home: "/Users/alice") },
+            executeInContext: { _, _, _, _ in XCTFail("窗口已失效不应执行钥匙串写入") }
+        )
+        var e = Array("old123".utf8), f = Array("new456".utf8)
+        let old3 = try SecureBuffer(consuming: &e), new3 = try SecureBuffer(consuming: &f)
+        XCTAssertThrowsError(try windowExpired.reencrypt(username: "alice", oldPassword: old3, newPassword: new3)) { err in
+            XCTAssertEqual(err as? KeychainSyncError, .unavailable)
+        }
     }
 }
