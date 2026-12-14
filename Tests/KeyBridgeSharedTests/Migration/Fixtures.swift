@@ -14,9 +14,10 @@ enum Fixture {
         Create mobile account at login = Enabled
     """
     static let kerberos = ";Kerberosv5;;fixtureuser@LAB.EXAMPLE;LAB.EXAMPLE;"
-    static let local = ";Kerberosv5;;fixtureuser@LKDC:SHA1.1234;LKDC:SHA1.1234;"
-    static let hash = ";ShadowHash;HASHLIST:<synthetic>"
-    static let token = ";SecureToken;marker"
+    static let lkdc = "LKDC:SHA1." + String(repeating: "aB12", count: 10)
+    static let local = ";Kerberosv5;;fixtureuser@\(lkdc);\(lkdc);"
+    static let hash = ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"
+    static let token = ";SecureToken;"
     static let cached = ";LocalCachedUser;/Active Directory/LAB/lab.example"
     static let volumeList = "fixtureuser,\(guid.uuidString)\nbackup,\(other)\n"
     static let apfs = """

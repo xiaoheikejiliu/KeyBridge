@@ -28,6 +28,7 @@ protocol MigrationProbe {
 }
 
 struct SystemProbe: MigrationProbe {
+    static let matchAny = ODMatchType(kODMatchAny)
     let runner: CommandRunner
 
     func binding() throws -> Binding {
@@ -39,7 +40,7 @@ struct SystemProbe: MigrationProbe {
 
     private func records(_ type: String, keys: [String]) throws -> [ODRecord] {
         let node = try ODNode(session: ODSession.default(), name: "/Local/Default")
-        let query = try ODQuery(node: node, forRecordTypes: type, attribute: nil, matchType: 0,
+        let query = try ODQuery(node: node, forRecordTypes: type, attribute: nil, matchType: Self.matchAny,
                                 queryValues: nil, returnAttributes: keys, maximumResults: 0)
         guard let result = try query.resultsAllowingPartial(false) as? [ODRecord], !result.isEmpty else {
             throw MigrationFailure.read

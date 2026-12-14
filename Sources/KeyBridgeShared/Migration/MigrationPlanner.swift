@@ -10,12 +10,12 @@ enum MobileAccountDetector {
         guard cached.count == 1, case .bound(let ad) = binding,
               let nodes = try? fields.strings(.node), nodes.count == 1 else { return .ambiguous }
         let path = nodes[0].components(separatedBy: "/")
-        guard path.count == 4, path[0].isEmpty, path[1] == "Active Directory", !path[2].isEmpty,
-              path[3].lowercased() == ad.domain || (path[2].lowercased() == ad.domain && path[3] == "All Domains") else {
-            return .ambiguous
-        }
-        let source = String(cached[0].dropFirst(";LocalCachedUser;".count))
-        guard source.isEmpty || source == nodes[0] else { return .ambiguous }
+        guard let forest = ad.forest?.lowercased(),
+              forest.range(of: #"\A[a-z0-9-]+(\.[a-z0-9-]+)+\z"#, options: .regularExpression) != nil,
+              path.count == 4, path[0].isEmpty, path[1] == "Active Directory",
+              path[2].lowercased() == forest || path[2].lowercased() == forest.components(separatedBy: ".")[0],
+              path[3].lowercased() == ad.domain,
+              cached[0].utf8.elementsEqual((";LocalCachedUser;" + nodes[0]).utf8) else { return .ambiguous }
         return .mobile
     }
 }
@@ -77,12 +77,12 @@ enum MigrationPlanner {
 
     private static func principal(_ value: String) throws -> (name: String, realm: String) {
         let fields = value.components(separatedBy: ";")
-        guard fields.count >= 5, fields[0].isEmpty, fields[1] == "Kerberosv5", fields[2].isEmpty,
-              fields.dropFirst(5).allSatisfy({ $0.isEmpty }) else { throw Block.authority }
+        guard fields.count == 5 || (fields.count == 6 && fields[5].isEmpty),
+              fields[0].isEmpty, fields[1] == "Kerberosv5", fields[2].isEmpty else { throw Block.authority }
         let parts = fields[3].components(separatedBy: "@")
         guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty,
               fields[4].isEmpty || fields[4] == parts[1] else { throw Block.authority }
-        return (parts[0], parts[1].lowercased())
+        return (parts[0], parts[1])
     }
 
     private static func localAttributes(_ s: UserRecordSnapshot, _ ad: BindingIdentity) throws -> Attributes {
@@ -91,7 +91,7 @@ enum MigrationPlanner {
         let user = s.id.user.lowercased()
         for value in original {
             let entry = try principal(value)
-            guard entry.realm == ad.domain, entry.name.lowercased() == user else { throw Block.authority }
+            guard entry.realm.lowercased() == ad.domain, entry.name.lowercased() == user else { throw Block.authority }
         }
         var kept = [Field]()
         var hashes = 0, tokens = 0
@@ -102,15 +102,20 @@ enum MigrationPlanner {
             case "LocalCachedUser": continue
             case "Kerberosv5":
                 let entry = try principal(value)
-                if entry.realm == ad.domain {
+                if entry.realm.lowercased() == ad.domain {
                     guard entry.name.lowercased() == user, original.contains(value) else { throw Block.authority }
                     continue
                 }
-                guard entry.realm.range(of: #"\Alkdc:sha1\.[0-9a-f]+\z"#, options: .regularExpression) != nil else {
+                guard entry.realm.range(of: #"\ALKDC:SHA1\.[0-9a-fA-F]{40}\z"#, options: .regularExpression) != nil else {
                     throw Block.authority
                 }
-            case "ShadowHash": hashes += 1
-            case "SecureToken": tokens += 1
+            case "ShadowHash":
+                let supported = ["", "HASHLIST:<SALTED-SHA512-PBKDF2>", "HASHLIST:<SALTED-SHA512-PBKDF2,SRP-RFC5054-4096-SHA512-PBKDF2>"]
+                guard parts.count == 3, supported.contains(parts[2]) else { throw Block.authority }
+                hashes += 1
+            case "SecureToken":
+                guard parts.count == 3, parts[2].isEmpty else { throw Block.authority }
+                tokens += 1
             default: throw Block.authority
             }
             kept.append(.string(value))

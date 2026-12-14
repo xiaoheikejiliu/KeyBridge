@@ -1,7 +1,13 @@
+import OpenDirectory
 import XCTest
 @testable import KeyBridgeShared
 
 final class MigrationInspectionTests: XCTestCase {
+    func testLocalEnumerationUsesSDKMatchAny() {
+        XCTAssertEqual(SystemProbe.matchAny, ODMatchType(kODMatchAny))
+        XCTAssertEqual(SystemProbe.matchAny, 1)
+    }
+
     func testBindingRequiresEvidence() {
         XCTAssertEqual(BindingInspector.inspect(Fixture.result(Fixture.show)).label, "bound")
         XCTAssertEqual(BindingInspector.inspect(Fixture.result("Not bound to Active Directory")), .unbound)
@@ -64,6 +70,40 @@ final class MigrationInspectionTests: XCTestCase {
             var s = plan.before
             s.attributes[.authority]?.append(.string(bad))
             XCTAssertThrowsError(try Fixture.plan(s))
+        }
+    }
+
+    func testRejectsMalformedRetentionTagsAndLKDC() throws {
+        let malformed = [(Fixture.hash, Fixture.hash + ";extra"), (Fixture.hash, ";ShadowHash;unknown"),
+                         (Fixture.token, Fixture.token + ";"), (Fixture.token, Fixture.token + "unknown")]
+        for (original, replacement) in malformed {
+            var s = try Fixture.snapshot()
+            s.attributes[.authority] = s.attributes[.authority]?.map { $0.text == original ? .string(replacement) : $0 }
+            XCTAssertThrowsError(try Fixture.plan(s))
+        }
+        for suffix in ["0123", String(repeating: "0", count: 39), String(repeating: "0", count: 41), String(repeating: "G", count: 40)] {
+            var s = try Fixture.snapshot()
+            let bad = Fixture.local.replacingOccurrences(of: Fixture.lkdc, with: "LKDC:SHA1." + suffix)
+            s.attributes[.authority]?[0] = .string(bad)
+            XCTAssertThrowsError(try Fixture.plan(s))
+        }
+    }
+
+    func testCachedAuthorityRequiresCompleteMatchingForestAndDomain() throws {
+        for path in ["/Active Directory/OTHER/lab.example", "/Active Directory/LAB/other.example",
+                     "/Active Directory/lab.example/All Domains", "/Active Directory/LAB/lab.example/extra"] {
+            var s = try Fixture.snapshot()
+            s.attributes[.node] = [.string(path)]
+            s.attributes[.authority]?[1] = .string(";LocalCachedUser;" + path)
+            XCTAssertEqual(MobileAccountDetector.detect(s.attributes, binding: s.binding), .ambiguous)
+        }
+        var s = try Fixture.snapshot()
+        s.binding = .bound(BindingIdentity(domain: Fixture.domain, computer: "mac$", forest: nil))
+        XCTAssertThrowsError(try Fixture.plan(s))
+        for bad in [";LocalCachedUser;", Fixture.cached + ";extra", ";LocalCachedUser;/Active Directory/OTHER/lab.example"] {
+            var changed = try Fixture.snapshot()
+            changed.attributes[.authority]?[1] = .string(bad)
+            XCTAssertThrowsError(try Fixture.plan(changed))
         }
     }
 
