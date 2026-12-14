@@ -6,6 +6,7 @@ public enum AuthDBWriteAuthorization: Sendable { case repairConsoleRule }
 
 protocol AuthDBRunning: Sendable {
     func read() throws -> Data
+    func requireWriteAccess() throws
     func write(_ rule: AuthDBRule) throws
 }
 
@@ -17,6 +18,10 @@ struct AuthDBCommandRunner: AuthDBRunning {
 
     static func requireWriteAccess(euid: uid_t, authorization: AuthDBWriteAuthorization?) throws {
         guard euid == 0, authorization == .repairConsoleRule else { throw Failure.unauthorized }
+    }
+
+    func requireWriteAccess() throws {
+        try Self.requireWriteAccess(euid: geteuid(), authorization: authorization)
     }
 
     func read() throws -> Data { try run(.read) }
@@ -37,10 +42,11 @@ struct AuthDBCommandRunner: AuthDBRunning {
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = pipe
         case .write(let xml):
-            try Self.requireWriteAccess(euid: geteuid(), authorization: authorization)
+            try requireWriteAccess()
             _ = try AuthDBRuleParser.parse(xml)
             // 即使模块内部直接调用，也不能绕过签名检查。
             do { try SystemPluginSignatureVerifier().verify() } catch { throw Failure.signatureBlocked }
+            try Task.checkCancellation()
             process.arguments = ["authorizationdb", "write", "system.login.console"]
             process.standardInput = pipe
             process.standardOutput = FileHandle.nullDevice
@@ -49,7 +55,6 @@ struct AuthDBCommandRunner: AuthDBRunning {
             }
         }
 
-        try Task.checkCancellation()
         try process.run()
         let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)

@@ -1,0 +1,174 @@
+import Foundation
+import os
+import XCTest
+@testable import KeyBridgeShared
+
+private enum FixtureError: Error { case failed }
+
+private final class FakeConsole: AuthDBRunning {
+    enum Fault { case read, denied, write, signatureChanged, concurrentChange, ignored, lostMetadata }
+    private let fault: Fault?
+    private let xml: OSAllocatedUnfairLock<Data>
+    let reads = OSAllocatedUnfairLock(initialState: 0)
+    let writes = OSAllocatedUnfairLock(initialState: 0)
+
+    init(_ data: Data = ConsoleFixture.xml(), fault: Fault? = nil) {
+        self.fault = fault
+        xml = OSAllocatedUnfairLock(initialState: data)
+    }
+
+    func simulateOTA() { xml.withLock { $0 = ConsoleFixture.xml() } }
+
+    func read() throws -> Data {
+        let count = reads.withLock { $0 += 1; return $0 }
+        if fault == .read { throw FixtureError.failed }
+        if fault == .concurrentChange && count == 2 { return ConsoleFixture.xml(["loginwindow:login"]) }
+        return xml.withLock { $0 }
+    }
+
+    func requireWriteAccess() throws {
+        if fault == .denied { throw AuthDBCommandRunner.Failure.unauthorized }
+    }
+
+    func write(_ rule: AuthDBRule) throws {
+        if fault == .signatureChanged { throw AuthDBCommandRunner.Failure.signatureBlocked }
+        writes.withLock { $0 += 1 }
+        switch fault {
+        case .write: throw FixtureError.failed
+        case .ignored: break
+        case .lostMetadata:
+            let changed = String(decoding: rule.xml, as: UTF8.self).replacingOccurrences(of: "future", with: "lost")
+            xml.withLock { $0 = Data(changed.utf8) }
+        default: xml.withLock { $0 = rule.xml }
+        }
+    }
+}
+
+private struct FakeVerifier: PluginSignatureVerifier {
+    var failure: SystemPluginSignatureVerifier.Failure?
+    func verify() throws { if let failure { throw failure } }
+}
+
+/// 前 N 个间隔推进虚拟时间，随后进入可取消的真实睡眠。
+private final class InspectionClock: RenewalClock {
+    let sleeps = OSAllocatedUnfairLock(initialState: [Duration]())
+    let sleeping = XCTestExpectation(description: "等待取消")
+    let ticks: Int
+    init(ticks: Int) { self.ticks = ticks }
+    func now() -> Date {
+        Date(timeIntervalSince1970: sleeps.withLock { Double($0.reduce(Duration.zero, +).components.seconds) })
+    }
+    func sleep(for delay: Duration) async throws {
+        let count = sleeps.withLock { $0.append(delay); return $0.count }
+        if count > ticks {
+            if count == ticks + 1 { sleeping.fulfill() }
+            try await Task.sleep(for: .seconds(5))
+            XCTFail("巡检未及时取消")
+            throw FixtureError.failed
+        }
+    }
+}
+
+final class AuthDBWatchdogTests: XCTestCase {
+    private typealias F = ConsoleFixture
+
+    func testBadSignatureOrPathBlocksBeforeAnyWriteEvenWhenChainHealthy() async throws {
+        let root = try temporaryRoot(self)
+        for fault in [SystemPluginSignatureVerifier.Failure.invalidSignature, .unsafeBundle] {
+            for chain in [F.native, F.healthy] {
+                let runner = FakeConsole(F.xml(chain))
+                let watchdog = AuthDBWatchdog(runner: runner, verifier: FakeVerifier(failure: fault),
+                                              directory: root.appendingPathComponent("never"))
+                let event = await watchdog.checkNow()
+                XCTAssertEqual(event.status, .signatureBlocked)
+                XCTAssertNil(event.snapshotPath)
+                XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+            }
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
+    func testInvalidInputAccessOrBackupPreventsWrite() async throws {
+        let root = try temporaryRoot(self)
+        let directory = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: root)
+        let cases: [(FakeConsole, AuthDBHealthSnapshot.Status)] = [
+            (FakeConsole(fault: .read), .readFailed),
+            (FakeConsole(Data("not xml".utf8)), .invalidRule),
+            (FakeConsole(F.xml([F.plugin])), .invalidRule),
+            (FakeConsole(fault: .denied), .writeDenied),
+            (FakeConsole(), .backupFailed)
+        ]
+        for (runner, status) in cases {
+            let watchdog = AuthDBWatchdog(runner: runner, verifier: FakeVerifier(), directory: directory)
+            let event = await watchdog.checkNow()
+            XCTAssertEqual(event.status, status)
+            XCTAssertNil(event.snapshotPath)
+            XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+        }
+    }
+
+    func testWriteFailureAndFullReadbackMismatchKeepExactSnapshot() async throws {
+        let directory = try temporaryRoot(self).appendingPathComponent("backups")
+        for fault in [FakeConsole.Fault.write, .ignored, .lostMetadata, .concurrentChange, .signatureChanged] {
+            let runner = FakeConsole(fault: fault)
+            let watchdog = AuthDBWatchdog(runner: runner, verifier: FakeVerifier(), directory: directory)
+            let event = await watchdog.checkNow()
+            XCTAssertEqual(event.status, fault == .signatureChanged ? .signatureBlocked : .writeFailed)
+            XCTAssertEqual(event.drift, [.missing])
+            let file = URL(fileURLWithPath: try XCTUnwrap(event.snapshotPath))
+            XCTAssertEqual(try Data(contentsOf: file), F.xml())
+            let blocked = fault == .concurrentChange || fault == .signatureChanged
+            XCTAssertEqual(runner.writes.withLock { $0 }, blocked ? 0 : 1)
+        }
+    }
+
+    func testImmediateInspectionPeriodicOTAAndCancellation() async throws {
+        let directory = try temporaryRoot(self).appendingPathComponent("backups")
+        let runner = FakeConsole(F.xml(F.healthy))
+        let clock = InspectionClock(ticks: 3)
+        let watchdog = AuthDBWatchdog(runner: runner, verifier: FakeVerifier(), directory: directory, clock: clock)
+        let events = OSAllocatedUnfairLock(initialState: [AuthDBHealthSnapshot]())
+        let task = Task {
+            await watchdog.run { event in
+                let count = events.withLock { $0.append(event); return $0.count }
+                if count == 2 { runner.simulateOTA() }
+            }
+        }
+        await fulfillment(of: [clock.sleeping], timeout: 2)
+        task.cancel()
+        await task.value
+        let results = events.withLock { $0 }
+        XCTAssertEqual(results.map(\.status), [.healthy, .healthy, .healed, .healthy])
+        XCTAssertEqual(results.map(\.timestamp.timeIntervalSince1970), [0, 60, 120, 180])
+        XCTAssertEqual(clock.sleeps.withLock { $0 }, Array(repeating: .seconds(60), count: 4))
+        XCTAssertEqual(runner.writes.withLock { $0 }, 1)
+        XCTAssertEqual(runner.reads.withLock { $0 }, 6)
+        let saved = try XCTUnwrap(results.compactMap(\.snapshotPath).first)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: saved)), F.xml())
+        XCTAssertEqual(try AuthDBRuleParser.parse(runner.read()).mechanisms, F.healthy)
+        XCTAssertEqual(try JSONDecoder().decode([AuthDBHealthSnapshot].self, from: JSONEncoder().encode(results)), results)
+
+        let resumed = XCTestExpectation(description: "取消后可重启")
+        let restart = Task { await watchdog.run { _ in resumed.fulfill() } }
+        await fulfillment(of: [resumed], timeout: 2)
+        restart.cancel()
+        await restart.value
+        XCTAssertEqual(runner.writes.withLock { $0 }, 1)
+    }
+
+    func testDelayedStartCanCancelWithoutReading() async throws {
+        let directory = try temporaryRoot(self).appendingPathComponent("backups")
+        let runner = FakeConsole()
+        let clock = InspectionClock(ticks: 0)
+        let watchdog = AuthDBWatchdog(runner: runner, verifier: FakeVerifier(), directory: directory,
+                                      clock: clock, interval: .seconds(13))
+        let task = Task { await watchdog.run(checkImmediately: false) { _ in XCTFail("不应产生事件") } }
+        await fulfillment(of: [clock.sleeping], timeout: 2)
+        task.cancel()
+        await task.value
+        XCTAssertEqual(clock.sleeps.withLock { $0 }, [.seconds(13)])
+        XCTAssertEqual(runner.reads.withLock { $0 }, 0)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+    }
+}
