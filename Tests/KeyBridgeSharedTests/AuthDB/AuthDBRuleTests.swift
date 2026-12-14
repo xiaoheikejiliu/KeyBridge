@@ -1,0 +1,89 @@
+import Foundation
+import XCTest
+import KeyBridgeShared
+
+enum ConsoleFixture {
+    static let plugin = "KeyBridgeAuth:login"
+    static let native = ["builtin:policy-banner", "loginwindow:login", "builtin:authenticate,privileged",
+                         "KeyBridgeAuthOther:login", "loginwindow:done"]
+    static let healthy = [native[0], plugin] + native.dropFirst()
+
+    static func xml(_ mechanisms: [String] = native) -> Data {
+        Data("""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+          <key>class</key><string>evaluate-mechanisms</string>
+          <key>mechanisms</key><array>\(mechanisms.map { "<string>\($0)</string>" }.joined())</array>
+          <key>shared</key><true/><key>version</key><integer>5</integer>
+          <key>future</key><dict><key>version</key><data>QUJD</data>
+            <key>other</key><array><false/><string>保留 &amp; XML</string></array></dict>
+        </dict></plist>
+        """.utf8)
+    }
+}
+
+final class AuthDBRuleTests: XCTestCase {
+    private typealias F = ConsoleFixture
+
+    func testRoundTripAndOTACorrectionPreserveUnknownKeys() throws {
+        let current = try AuthDBRuleParser.parse(F.xml())
+        XCTAssertEqual(current.mechanisms, F.native)
+        XCTAssertEqual(try AuthDBRuleParser.parse(current.xml), current)
+        let plan = try AuthDBPlanner.planRepair(current: current, expected: .standard)
+        XCTAssertEqual(plan.drift, [.missing])
+        XCTAssertNotEqual(plan.target.fingerprint, current.fingerprint)
+        XCTAssertEqual(plan.target.mechanisms, F.healthy)
+        func fields(_ data: Data) throws -> NSDictionary {
+            try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary)
+        }
+        XCTAssertEqual(try fields(current.xml), try fields(F.xml()))
+        XCTAssertEqual(try fields(plan.target.xml), try fields(F.xml(F.healthy)))
+        let second = try AuthDBPlanner.planRepair(current: AuthDBRuleParser.parse(plan.target.xml), expected: .standard)
+        XCTAssertTrue(second.isHealthy)
+        XCTAssertEqual(second.target, plan.target)
+    }
+
+    func testOrderDuplicateResidualAndCustomAnchor() throws {
+        let cases: [([String], Set<AuthDBRepairPlan.Drift>)] = [
+            (F.native + [F.plugin], [.misplaced]),
+            ([F.native[0], F.plugin, F.plugin] + F.native.dropFirst(), [.duplicate]),
+            (["KeyBridgeAuth:old,privileged", "KeyBridgeAuth", "keybridgeauth:broken"] + F.healthy, [.residual]),
+            ([F.plugin] + F.healthy, [.misplaced, .duplicate])
+        ]
+        for (chain, drift) in cases {
+            let plan = try AuthDBPlanner.planRepair(current: AuthDBRuleParser.parse(F.xml(chain)), expected: .standard)
+            XCTAssertEqual(plan.drift, drift)
+            XCTAssertEqual(plan.target.mechanisms, F.healthy)
+        }
+        let custom = try AuthDBPolicy(mechanism: "KeyBridgeAuth:verify", insertBefore: .authenticate)
+        let plan = try AuthDBPlanner.planRepair(current: AuthDBRuleParser.parse(F.xml(F.healthy)), expected: custom)
+        var wanted = F.native
+        wanted.insert(custom.mechanism, at: 2)
+        XCTAssertEqual(plan.target.mechanisms, wanted)
+    }
+
+    func testInvalidPolicyAndUnsafeAnchors() throws {
+        for value in ["", "other:login", "KeyBridgeAuth:", "KeyBridgeAuth:x,privileged", "KeyBridgeAuth:x:y"] {
+            XCTAssertThrowsError(try AuthDBPolicy(mechanism: value))
+        }
+        for chain in [[F.plugin], F.native + ["loginwindow:login"]] {
+            let rule = try AuthDBRuleParser.parse(F.xml(chain))
+            XCTAssertThrowsError(try AuthDBPlanner.planRepair(current: rule, expected: .standard)) {
+                XCTAssertEqual($0 as? AuthDBRuleError, .unsafeAnchor)
+            }
+        }
+    }
+
+    func testCorruptRuleIsNotRebuiltFromDefaults() throws {
+        let duplicate = "<key>mechanisms</key><array><string>x</string></array>"
+        let invalid = ["", "<array/>", "<dict/>", "<dict><key>mechanisms</key><array><integer>1</integer></array></dict>",
+                       "<dict>\(duplicate)\(duplicate)</dict>"]
+        for body in invalid {
+            XCTAssertThrowsError(try AuthDBRuleParser.parse(Data("<plist>\(body)</plist>".utf8)))
+        }
+        for data in [F.xml([]), F.xml(["  "]), F.xml() + Data("garbage".utf8), F.xml().dropLast(12)] {
+            XCTAssertThrowsError(try AuthDBRuleParser.parse(data))
+        }
+    }
+}
