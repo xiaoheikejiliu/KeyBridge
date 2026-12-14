@@ -1,0 +1,88 @@
+import Foundation
+import OpenDirectory
+
+public enum PasswordDrift: Sendable, Equatable {
+    case inSync, drifted, localAccountMissing, indeterminate
+}
+
+public protocol LocalPasswordVerifier: Sendable {
+    /// 只在本地目录明确拒绝口令时报告 drifted；锁定、策略和服务故障均不是漂移。
+    func verify(username: String, password: SecureBuffer) throws -> PasswordDrift
+}
+
+public struct PasswordDriftDetector: Sendable {
+    private let verifier: any LocalPasswordVerifier
+
+    public init(verifier: any LocalPasswordVerifier = OpenDirectoryPasswordVerifier()) {
+        self.verifier = verifier
+    }
+
+    /// 消耗已通过 AD 验证的口令。需要继续同步时由协调器传入独立副本。
+    public func detect(username: String, newPassword: SecureBuffer) -> PasswordDrift {
+        defer { newPassword.wipe() }
+        do {
+            try LocalAccountPolicy.validate(username: username)
+            return try verifier.verify(username: username, password: newPassword)
+        } catch { return .indeterminate }
+    }
+}
+
+/// 与守护进程使用相同的本地账号准入规则，不能通过搜索路径回落到 AD。
+struct SyncAccount {
+    let record: ODRecordRef
+    let uid: uid_t
+    let home: String
+    let guid: UUID?
+
+    static func lookup(_ username: String) throws -> SyncAccount? {
+        try LocalAccountPolicy.validate(username: username)
+        let path = LocalAccountPolicy.localNode
+        let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
+                    kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
+                    kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID] as CFArray
+        guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
+              let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
+              ODNodeGetName(node)?.takeUnretainedValue() as String? == path else {
+            throw KeyBridgeXPCError.serviceUnavailable
+        }
+        var failure: Unmanaged<CFError>?
+        let result = ODNodeCopyRecord(node, kODRecordTypeUsers, username as CFString, keys, &failure)
+        // CFODNode.h: 只有 NULL 记录 + NULL 错误才代表未找到。
+        if let failure { failure.release(); throw KeyBridgeXPCError.serviceUnavailable }
+        guard let record = result?.takeRetainedValue() else { return nil }
+        guard ODRecordGetRecordType(record)?.takeUnretainedValue() as String? == kODRecordTypeUsers,
+              let name = ODRecordGetRecordName(record)?.takeUnretainedValue(),
+              let details = ODRecordCopyDetails(record, keys, nil)?.takeRetainedValue() as NSDictionary?,
+              let home = (details[kODAttributeTypeNFSHomeDirectory] as? [String])?.first else {
+            throw KeyBridgeXPCError.accountNotAllowed
+        }
+        let uid = try LocalAccountPolicy.authorize(username: username, recordName: name as String,
+                                                   attributes: details, callerUID: geteuid())
+        let ids = details[kODAttributeTypeGUID] as? [String]
+        return SyncAccount(record: record, uid: uid, home: home,
+                           guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil)
+    }
+}
+
+public struct OpenDirectoryPasswordVerifier: LocalPasswordVerifier {
+    public init() {}
+
+    public func verify(username: String, password: SecureBuffer) throws -> PasswordDrift {
+        defer { password.wipe() }
+        guard let account = try SyncAccount.lookup(username) else { return .localAccountMissing }
+        var status = PasswordDrift.indeterminate
+        try password.withConsumedPassword { value in
+            var failure: Unmanaged<CFError>?
+            let verified = ODRecordVerifyPassword(account.record, value, &failure)
+            status = Self.classify(verified: verified, error: failure?.takeRetainedValue())
+        }
+        return status
+    }
+
+    static func classify(verified: Bool, error: CFError?) -> PasswordDrift {
+        guard let error else { return verified ? .inSync : .indeterminate }
+        guard !verified, CFEqual(CFErrorGetDomain(error), kODErrorDomainFramework),
+              CFErrorGetCode(error) == Int(kODErrorCredentialsInvalid.rawValue) else { return .indeterminate }
+        return .drifted
+    }
+}
