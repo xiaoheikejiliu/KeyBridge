@@ -15,12 +15,17 @@ final class ManagedPolicyConfigTests: XCTestCase {
         "emergencyEscapeAccounts": ["_Recovery"], "emergencyEscapeTrigger": "Desk-1",
     ] }
 
+    private var policyWithManualSync: [String: Any] {
+        policy.merging(["allowManualSync": true]) { _, new in new }
+    }
+
     private func assertReadFailure(_ snapshot: ConfigSnapshot, keys: Set<ConfigKey>,
                                    file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(snapshot.issues, ConfigKey.allCases.filter(keys.contains).map {
             .init(key: $0, reason: "无法可靠读取强制策略")
         }, file: file, line: line)
         let config = snapshot.config
+        XCTAssertFalse(config.allowManualSync, file: file, line: line)
         XCTAssertFalse(config.allowJITAdminElevation, file: file, line: line)
         XCTAssertFalse(config.authDBRepairEnabled, file: file, line: line)
         XCTAssertFalse(config.emergencyEscapeEnabled, file: file, line: line)
@@ -33,12 +38,13 @@ final class ManagedPolicyConfigTests: XCTestCase {
 
     @MainActor func testSynchronizationFailureRevokesPolicyUntilSuccessfulReload() {
         var pass = 0, failingPass = 0
-        let values = policy
+        let values = policyWithManualSync
         let reader = SystemPreferencesReader(synchronize: { pass += 1; return pass != failingPass },
                                              isForced: { values[$0.rawValue] != nil }, copyValue: { values[$0.rawValue] })
         let store = ConfigStore(source: reader)
         let good = store.current
         XCTAssertTrue(good.config.authDBRepairEnabled)
+        XCTAssertTrue(good.config.allowManualSync)
         for failure in [1, 2] {
             pass = 0; failingPass = failure
             store.reload()
@@ -50,7 +56,7 @@ final class ManagedPolicyConfigTests: XCTestCase {
     }
 
     @MainActor func testPartialForcedReadFailureRevokesAllSecurityPolicies() {
-        let values = policy
+        let values = policyWithManualSync
         for key in ConfigKey.allCases {
             let reader = SystemPreferencesReader(synchronize: { true }, isForced: { $0 == key || values[$0.rawValue] != nil },
                                                  copyValue: { $0 == key ? nil : values[$0.rawValue] })

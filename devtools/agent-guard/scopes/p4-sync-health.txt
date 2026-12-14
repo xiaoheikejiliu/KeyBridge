@@ -2,6 +2,7 @@
 ^Sources/KeyBridgeShared/Agent/
 ^Sources/KeyBridgeShared/Observability/
 ^Sources/KeyBridgeShared/Sync/LocalPasswordUpdater\.swift$
+^Sources/KeyBridgeShared/Sync/FileVaultTokenVerifier\.swift$
 ^Tests/KeyBridgeSharedTests/XPC/
 ^Tests/KeyBridgeSharedTests/Agent/
 ^Tests/KeyBridgeSharedTests/Observability/

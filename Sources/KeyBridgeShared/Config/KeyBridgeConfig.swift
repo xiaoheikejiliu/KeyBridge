@@ -147,6 +147,7 @@ public struct KeyBridgeConfig: Equatable, Sendable {
         }
         if !failedKeys.isEmpty {
             // 策略快照不完整：即使其它强制键读取成功，也不能据此授权。
+            config.allowManualSync = false
             config.invalidJITRestrictions = true
             config.invalidEscapePolicy = true
             config.allowJITAdminElevation = false
