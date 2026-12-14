@@ -52,7 +52,11 @@ public struct SystemTCPProbe: TCPProbing {
 /// 一次路由只建一个绝对截止时间。看门狗独立于工作任务；不使用离开 scope 时须等待子任务的 race。
 struct LoginBudget: Sendable {
     let deadline: DispatchTime
-    init(_ seconds: TimeInterval) { deadline = .now() + networkBudget(seconds) }
+    init(_ seconds: TimeInterval) {
+        let limit = networkBudget(seconds)
+        // 给唤醒、释放连接和发布路由预留最多 10ms，不在预算用尽后才启动降级。
+        deadline = .now() + (limit - min(0.010, limit / 10))
+    }
     var expired: Bool { Task.isCancelled || DispatchTime.now() >= deadline }
 
     func run<T: Sendable>(onTimeout: T, _ work: @escaping @Sendable () async -> T) async -> T {
@@ -68,9 +72,10 @@ struct LoginBudget: Sendable {
         timer.resume()
         defer { timer.cancel(); worker.cancel() }
         do {
-            return try await withTaskCancellationHandler {
+            let result = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { _ = reply.install($0) }
             } onCancel: { reply.finish(.failure(CancellationError())) }
+            return expired ? onTimeout : result
         } catch { return onTimeout }
     }
 }
@@ -101,7 +106,7 @@ public struct IntranetReachabilityProbe: Sendable {
     }
 
     func probe(config: KeyBridgeConfig, budget: LoginBudget) async -> IntranetState {
-        guard let _ = config.kerberosRealm, !config.invalidKDCOverrides else { return .notConfigured }
+        guard config.kerberosRealm != nil, !config.invalidKDCOverrides else { return .notConfigured }
         var path = observer.snapshot
         if path == nil {
             for await first in observer.updates() { path = first; break }
@@ -116,7 +121,10 @@ public struct IntranetReachabilityProbe: Sendable {
         catch { return budget.expired ? .timedOut : .dnsUnavailable }
         for record in records {
             guard !budget.expired else { return .timedOut }
-            guard let endpoint = IntranetEndpoint(host: record.target, port: record.port) else { continue }
+            // SRV Target 是绝对名，不让系统搜索后缀将其重定向；固定端点保留配置语义。
+            let absolute = config.kdcOverrides.isEmpty && !record.target.hasSuffix(".")
+            let host = absolute ? record.target + "." : record.target
+            guard let endpoint = IntranetEndpoint(host: host, port: record.port) else { continue }
             let start = DispatchTime.now().uptimeNanoseconds
             if await tcp.connect(to: endpoint, deadline: budget.deadline) {
                 guard !budget.expired else { return .timedOut }

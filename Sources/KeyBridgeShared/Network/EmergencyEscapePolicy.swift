@@ -29,11 +29,12 @@ public struct EmergencyEscapePolicy: Equatable, Sendable {
     /// 在配置刷新时加载并缓存，勿在登录关键路径同步访问偏好服务。未强制下发的值一律忽略。
     public static func loadManaged() throws -> Self {
         let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
-        CFPreferencesAppSynchronize(domain)
+        guard CFPreferencesAppSynchronize(domain) else { throw EscapePolicyError.invalidManagedPolicy }
         var values: [String: Any] = [:]
         for key in ["emergencyEscapeEnabled", "emergencyEscapeAccounts", "emergencyEscapeTrigger"] {
             guard CFPreferencesAppValueIsForced(key as CFString, domain) else { continue }
-            values[key] = CFPreferencesCopyAppValue(key as CFString, domain)
+            guard let value = CFPreferencesCopyAppValue(key as CFString, domain) else { throw EscapePolicyError.invalidManagedPolicy }
+            values[key] = value
         }
         return try parseManaged(values)
     }
