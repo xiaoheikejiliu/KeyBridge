@@ -122,6 +122,10 @@ fi
 
 version='<CFBundleShortVersionString>'
 if ((!dry_run)); then
+    /usr/bin/cmp -s "$root/Sources/KeyBridgeAgent/Resources/AppIcon.icns" "$agent/Contents/Resources/AppIcon.icns" ||
+        fail '暂存的 Agent 图标缺失或与源文件不符'
+    [[ $(/usr/bin/plutil -extract CFBundleIconFile raw -expect string -- "$agent/Contents/Info.plist") == AppIcon ]] ||
+        fail 'Agent 的 CFBundleIconFile 未指向 AppIcon'
     version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -n -- "$agent/Contents/Info.plist")
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '无效的包版本'
 fi

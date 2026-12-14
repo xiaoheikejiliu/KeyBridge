@@ -24,11 +24,16 @@ targets:
   KeyBridgeAgent:
     templates: [KeyBridgeProduct]
     type: application
-    sources: [Sources/KeyBridgeAgent]
+    sources:
+      - path: Sources/KeyBridgeAgent
+        excludes: [Resources]
+      - path: Sources/KeyBridgeAgent/Resources/AppIcon.icns
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.agent
         INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_FILE: Sources/KeyBridgeAgent/Resources/Info.plist
   KeyBridgeDaemon:
     templates: [KeyBridgeProduct]
     type: tool

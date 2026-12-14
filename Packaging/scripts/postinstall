@@ -9,11 +9,11 @@ for path in "${bundle_dirs[@]}"; do
     check_path d "$path"
     [[ -d $path ]] || fail "缺少目录：$path"
 done
-for path in "${executables[@]}" "${plists[@]}"; do
+for path in "${executables[@]}" "${plists[@]}" "${resources[@]}"; do
     check_path f "$path"
     [[ -f $path ]] || fail "缺少文件：$path"
 done
 plutil -lint -- "${plists[@]}"
-chown -h root:wheel "${bundle_dirs[@]}" "${executables[@]}" "${plists[@]}"
+chown -h root:wheel "${bundle_dirs[@]}" "${executables[@]}" "${plists[@]}" "${resources[@]}"
 chmod 0755 "${bundle_dirs[@]}" "${executables[@]}"
-chmod 0644 "${plists[@]}"
+chmod 0644 "${plists[@]}" "${resources[@]}"

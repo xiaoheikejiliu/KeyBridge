@@ -30,7 +30,8 @@ def check_static():
     assert common['ldapsPort'] == 636 and common['allowManualSync'] is False
     assert common['passwordExpiryWarningDays'] == [14, 7, 3] and common['kdcOverrides'] == []
     assert not common.keys() & security.keys()
-    assert security == dict(adminGroups=[], blockedGroups=[], deniedNames=[], authDBRepairEnabled=False,
+    assert security['allowJITAdminElevation'] is False
+    assert security == dict(allowJITAdminElevation=False, adminGroups=[], blockedGroups=[], deniedNames=[], authDBRepairEnabled=False,
                             emergencyEscapeEnabled=False, emergencyEscapeAccounts=[])
     print('PASS: 通用与扩展 MDM 策略组、最小权限默认值')
     deployment = plistlib.loads((ROOT / 'Profiles/com.keybridge.pppc.example.mobileconfig').read_bytes())

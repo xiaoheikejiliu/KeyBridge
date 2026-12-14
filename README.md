@@ -1,3 +1,5 @@
+![KeyBridge 品牌封面：面向内网 Active Directory 的 macOS 身份认证客户端](docs/assets/banner.jpeg)
+
 # KeyBridge
 
 > 面向纯内网 Active Directory 环境的 macOS 免加域身份认证与密码同步客户端。
@@ -19,7 +21,7 @@ KeyBridge 采用 **“无损退域 + 标准本地账号 + 轻量身份同步”*
 
 ---
 
-## 核心特性
+## 核心特性（产品目标）
 
 - **存量设备无损退域迁移**：安全解除 AD 绑定，将现有 AD 移动账号转为标准本地账号，完整保留原有 UID、主目录数据与 FileVault SecureToken。
 - **原生 Kerberos 票据与到期提醒**：基于 DNS SRV 自动发现内网 KDC，维护 TGT 获取与后台续期；通过 LDAPS（636）+ SASL 轮询域密码到期策略，按阈值触发菜单栏状态变更与系统通知。
@@ -38,7 +40,7 @@ KeyBridge 采用 **“无损退域 + 标准本地账号 + 轻量身份同步”*
 | **操作系统** | macOS 13 (Ventura) – macOS 27+（支持 Apple Silicon 与 Intel） |
 | **目录服务** | 纯内网本地 Active Directory（无需云端 IdP） |
 | **内网端口** | DNS SRV（53）、Kerberos KDC（TCP/UDP 88）、`kpasswd`（TCP/UDP 464）、LDAPS（TCP 636，强制校验企业根证书） |
-| **管理平台** | 企业 MDM（如 ManageEngine Endpoint Central / Apple Business Manager），用于下发 `.mobileconfig`、PPPC 策略及 `.pkg` 安装包 |
+| **管理平台** | 批量部署建议使用企业 MDM；无 MDM 的单机试点可手动安装客户端策略，详见[部署指南](Packaging/README.md) |
 
 ---
 
@@ -86,7 +88,9 @@ KeyBridge 严格遵循最小权限原则，划分为用户态、特权守护态�
 
 ---
 
-## 仓库目录规划
+## 仓库导览
+
+[源码模块](Sources/) · [策略模板](Profiles/) · [构建、部署与应急回退](Packaging/README.md)
 
 ```text
 .
@@ -94,14 +98,14 @@ KeyBridge 严格遵循最小权限原则，划分为用户态、特权守护态�
 ├── docs/
 │   ├── PRD.md                    # 产品需求规格说明（Markdown）
 │   └── keybridge-prd.html        # 交互式 PRD、Archify 系统架构图与数据流程图
-├── Sources/                      # （规划中）Swift 工程源码
+├── Sources/                      # 工程源码
 │   ├── KeyBridgeAgent/           # 菜单栏 LaunchAgent
 │   ├── KeyBridgeDaemon/          # 特权 LaunchDaemon & XPC 服务
 │   ├── KeyBridgeAuthPlugin/      # LoginWindow Authorization Plugin (.bundle)
 │   ├── KeyBridgeMigrator/        # 退域与移动账号无损迁移 CLI
 │   └── KeyBridgeShared/          # 公共协议、Kerberos/LDAPS/MDM 模块
-├── Profiles/                     # （规划中）MDM .mobileconfig 配置与 PPPC 模板
-└── Packaging/                    # （规划中）Launchd plist、签名与 .pkg 打包脚本
+├── Profiles/                     # 客户端与 PPPC 策略模板
+└── Packaging/                    # launchd plist、签名与 .pkg 打包脚本
 ```
 
 ---

@@ -1,6 +1,12 @@
 ^Sources/KeyBridgeShared/XPC/
 ^Sources/KeyBridgeShared/Agent/
 ^Sources/KeyBridgeShared/Observability/
+^Sources/KeyBridgeShared/Sync/LocalPasswordUpdater\.swift$
 ^Tests/KeyBridgeSharedTests/XPC/
 ^Tests/KeyBridgeSharedTests/Agent/
 ^Tests/KeyBridgeSharedTests/Observability/
+^Tests/KeyBridgeSharedTests/Sync/
+^Packaging/mdm-extension-attribute\.sh$
+^Packaging/build\.sh$
+^Packaging/scripts/
+^Packaging/check\.py$
