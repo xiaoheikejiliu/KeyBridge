@@ -61,10 +61,12 @@ final class LoginRoutingTests: XCTestCase {
         })
         let result = await AuthRoutingDecisionEngine(network: network, boot: Boot()).route(username: "u",
             snapshot: config(pins: ["first.example", "[::1]:636"]), policy: .disabled)
-        XCTAssertEqual(result, .authenticateWithAD(endpoint: IntranetEndpoint(host: "::1", port: 636)!))
+        guard case let .authenticateWithAD(endpoint, budget) = result else { return XCTFail("应路由到备用端点") }
+        XCTAssertEqual(endpoint, IntranetEndpoint(host: "::1", port: 636))
         let seen = attempts.withLock { $0 }
         XCTAssertEqual(seen.map { $0.0.host }, ["first.example", "::1"])
         XCTAssertEqual(seen.first?.1, seen.last?.1)
+        XCTAssertEqual(budget.deadline, seen.first?.1)
     }
 
     func testHangingDNSAndTCPMeetEndToEndBudgetAndCancelWork() async throws {
@@ -117,17 +119,56 @@ final class LoginRoutingTests: XCTestCase {
         XCTAssertEqual(calls.withLock { $0 }, 2)
     }
 
+    func testAuthenticationSharesProbeDeadlineAndRejectsLateSuccess() async {
+        let network = probe(tcp: MockTCPProbe { _, _ in
+            try? await Task.sleep(for: .milliseconds(35)); return true
+        })
+        let engine = AuthRoutingDecisionEngine(network: network, boot: Boot())
+        let snapshot = config(timeout: 0.18), start = ContinuousClock.now
+        let route = await engine.route(username: "u", snapshot: snapshot, policy: .disabled)
+        guard case let .authenticateWithAD(_, budget) = route else { return XCTFail("探测应成功") }
+        let called = OSAllocatedUnfairLock(initialState: false)
+        let result = await AuthRoutingDecisionEngine.executeWithFallback(budget: budget) { remaining in
+            called.withLock { $0 = true }
+            XCTAssertLessThan(remaining, 0.15)
+            try? await Task.sleep(for: .milliseconds(300))
+            return true // 超时后返回的“成功”也必须丢弃。
+        }
+        XCTAssertTrue(called.withLock { $0 })
+        XCTAssertLessThanOrEqual(start.duration(to: .now), .milliseconds(180))
+        guard case .fallbackToLocal(reason: .timedOut) = result else { return XCTFail("超时必须选择本地认证") }
+    }
+
+    func testMinimumAuthenticationBudgetBoundary() async {
+        let budget = LoginBudget(0.2), endpoint = IntranetEndpoint(host: "dc.example", port: 88)!
+        func decision(remainingMs: Int) -> AuthRoutingDecision {
+            AuthRoutingDecisionEngine.decide(username: "u", config: config().config, issues: [], policy: .disabled,
+                request: .init(), safeMode: false, network: .reachable(endpoint: endpoint, latencyMs: 0),
+                budget: budget, at: budget.deadline - .milliseconds(remainingMs))
+        }
+        XCTAssertEqual(decision(remainingMs: 51), .authenticateWithAD(endpoint: endpoint, budget: budget))
+        XCTAssertEqual(decision(remainingMs: 50), .fallbackToLocal(reason: .timedOut))
+        let result = await AuthRoutingDecisionEngine.executeWithFallback(budget: LoginBudget(0.045)) { _ in XCTFail("预算不足，不得开始认证") }
+        guard case .fallbackToLocal(reason: .timedOut) = result else { return XCTFail() }
+    }
+
+    func testAuthenticationResultDoesNotConvertDenialToLocalFallback() async {
+        let result = await AuthRoutingDecisionEngine.executeWithFallback(budget: LoginBudget(0.2)) { _ in false }
+        guard case .completed(false) = result else { return XCTFail("应保留认证拒绝") }
+    }
+
     func testInvalidConfigurationCannotAuthenticateEvenWithPositiveProbe() {
+        let budget = LoginBudget(1)
         let reachable = IntranetState.reachable(endpoint: IntranetEndpoint(host: "dc.example", port: 88)!, latencyMs: 1)
         for snapshot in [config(timeout: 6), config(pins: ["bad url"]), config(pins: ["dc.example:123"])] {
             XCTAssertEqual(AuthRoutingDecisionEngine.decide(username: "u", config: snapshot.config, issues: snapshot.issues,
-                            policy: .disabled, request: .init(), safeMode: false, network: reachable, watchdogExpired: false),
+                            policy: .disabled, request: .init(), safeMode: false, network: reachable, budget: budget, at: .now()),
                            .fallbackToLocal(reason: .invalidConfiguration))
         }
         XCTAssertEqual(AuthRoutingDecisionEngine.decide(username: "u", config: config().config, issues: [], policy: .disabled,
-                        request: .init(), safeMode: false, network: reachable, watchdogExpired: true), .fallbackToLocal(reason: .timedOut))
+                        request: .init(), safeMode: false, network: reachable, budget: budget, at: budget.deadline), .fallbackToLocal(reason: .timedOut))
         XCTAssertEqual(AuthRoutingDecisionEngine.decide(username: "u", config: .init(), issues: [], policy: .disabled,
-                        request: .init(), safeMode: false, network: reachable, watchdogExpired: false), .fallbackToLocal(reason: .notConfigured))
+                        request: .init(), safeMode: false, network: reachable, budget: budget, at: .now()), .fallbackToLocal(reason: .notConfigured))
     }
 
     func testSafeModeAndUnreadableBootStateSkipNetwork() async {
@@ -137,6 +178,14 @@ final class LoginRoutingTests: XCTestCase {
             XCTAssertEqual(result, expected)
         }
         XCTAssertFalse(EscapeEvaluator.isSafeMode("-xx option=-x"))
+    }
+
+    func testSafeModeOnlyAcceptsASCIITokenDelimiters() {
+        for sep in [" ", "\t", "\r", "\n"] { XCTAssertTrue(EscapeEvaluator.isSafeMode("arg\(sep)-x\(sep)-v")) }
+        for sep in ["\u{00A0}", "\u{2003}", "\u{000B}"] {
+            XCTAssertFalse(EscapeEvaluator.isSafeMode("arg\(sep)-x"))
+            XCTAssertFalse(EscapeEvaluator.isSafeMode("-x\(sep)-v"))
+        }
     }
 
     func testEscapeNeedsExactTrustedLocalAdminAndConfiguredTrigger() async throws {

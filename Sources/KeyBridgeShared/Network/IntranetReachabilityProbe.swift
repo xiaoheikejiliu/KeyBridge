@@ -50,12 +50,16 @@ public struct SystemTCPProbe: TCPProbing {
 }
 
 /// 一次路由只建一个绝对截止时间。看门狗独立于工作任务；不使用离开 scope 时须等待子任务的 race。
-struct LoginBudget: Sendable {
-    let deadline: DispatchTime
-    init(_ seconds: TimeInterval) {
+public struct LoginBudget: Equatable, Sendable {
+    public let deadline: DispatchTime
+    public init(_ seconds: TimeInterval) {
         let limit = networkBudget(seconds)
         // 给唤醒、释放连接和发布路由预留最多 10ms，不在预算用尽后才启动降级。
         deadline = .now() + (limit - min(0.010, limit / 10))
+    }
+    public func remaining(at now: DispatchTime = .now()) -> TimeInterval {
+        guard now < deadline else { return 0 }
+        return Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1e9
     }
     var expired: Bool { Task.isCancelled || DispatchTime.now() >= deadline }
 

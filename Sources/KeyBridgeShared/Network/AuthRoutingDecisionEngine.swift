@@ -7,12 +7,21 @@ public enum LocalFallbackReason: String, Sendable {
 
 /// 只选择认证提供者；两个本地分支都必须继续系统密码认证，绝不是授权成功。
 public enum AuthRoutingDecision: Equatable, Sendable {
-    case authenticateWithAD(endpoint: IntranetEndpoint)
+    case authenticateWithAD(endpoint: IntranetEndpoint, budget: LoginBudget)
     case localEscape(reason: EscapeReason)
     case fallbackToLocal(reason: LocalFallbackReason)
 }
 
+/// completed 透传认证器的实际结果（包括拒绝）；不是授权成功标记。
+public enum ADAuthenticationOutcome<Value: Sendable>: Sendable {
+    case completed(Value)
+    case fallbackToLocal(reason: LocalFallbackReason)
+}
+
 public struct AuthRoutingDecisionEngine: Sendable {
+    private static func canStartAuthentication(_ budget: LoginBudget, at now: DispatchTime) -> Bool {
+        budget.deadline > now + .milliseconds(50)
+    }
     private let network: IntranetReachabilityProbe
     private let boot: any BootArgumentsReading
     public init(network: IntranetReachabilityProbe = .init(), boot: any BootArgumentsReading = SystemBootArguments()) {
@@ -35,9 +44,10 @@ public struct AuthRoutingDecisionEngine: Sendable {
         return nil
     }
 
-    private static func fromNetwork(_ state: IntranetState) -> AuthRoutingDecision {
+    private static func fromNetwork(_ state: IntranetState, budget: LoginBudget, at now: DispatchTime) -> AuthRoutingDecision {
         switch state {
-        case let .reachable(endpoint, _): .authenticateWithAD(endpoint: endpoint)
+        case let .reachable(endpoint, _): canStartAuthentication(budget, at: now)
+            ? .authenticateWithAD(endpoint: endpoint, budget: budget) : .fallbackToLocal(reason: .timedOut)
         case .offline: .fallbackToLocal(reason: .offline)
         case .dnsUnavailable: .fallbackToLocal(reason: .dnsUnavailable)
         case .kdcUnreachable: .fallbackToLocal(reason: .kdcUnreachable)
@@ -48,10 +58,11 @@ public struct AuthRoutingDecisionEngine: Sendable {
 
     /// 无副作用的决策表；生产调用 route 以包含看门狗和审计。
     public static func decide(username: String, config: KeyBridgeConfig, issues: [ConfigIssue], policy: EmergencyEscapePolicy?,
-                              request: EscapeRequest, safeMode: Bool?, network: IntranetState, watchdogExpired: Bool) -> AuthRoutingDecision {
-        guard !watchdogExpired else { return .fallbackToLocal(reason: .timedOut) }
+                              request: EscapeRequest, safeMode: Bool?, network: IntranetState,
+                              budget: LoginBudget, at now: DispatchTime) -> AuthRoutingDecision {
+        guard now < budget.deadline else { return .fallbackToLocal(reason: .timedOut) }
         return preflight(username: username, config: config, issues: issues, policy: policy, request: request, safeMode: safeMode)
-            ?? fromNetwork(network)
+            ?? fromNetwork(network, budget: budget, at: now)
     }
 
     /// 传入 ConfigStore.current（保留解析 issues），以及预加载的 MDM 策略快照。
@@ -63,10 +74,25 @@ public struct AuthRoutingDecisionEngine: Sendable {
             if let local = Self.preflight(username: username, config: config, issues: snapshot.issues, policy: policy,
                                           request: request, safeMode: safeMode) { return local }
             guard !budget.expired else { return .fallbackToLocal(reason: .timedOut) }
-            return Self.fromNetwork(await network.probe(config: config, budget: budget))
+            let state = await network.probe(config: config, budget: budget)
+            return Self.fromNetwork(state, budget: budget, at: .now())
         }
         Self.audit(decision)
         return decision
+    }
+
+    /// M07 须使用 AD 路由所携的 budget，不能重置 networkTimeout。闭包须响应取消；
+    /// 其返回值（如 Result<Void, KerberosError>）原样透传，仅看门狗/取消会在此处触发本地降级。
+    public static func executeWithFallback<Value: Sendable>(budget: LoginBudget,
+        authenticate: @escaping @Sendable (_ remainingSeconds: TimeInterval) async -> Value
+    ) async -> ADAuthenticationOutcome<Value> {
+        let result: ADAuthenticationOutcome<Value> = await budget.run(onTimeout: .fallbackToLocal(reason: .timedOut)) {
+            let now = DispatchTime.now()
+            guard canStartAuthentication(budget, at: now) else { return .fallbackToLocal(reason: .timedOut) }
+            return .completed(await authenticate(budget.remaining(at: now)))
+        }
+        if case let .fallbackToLocal(reason) = result { audit(.fallbackToLocal(reason: reason)) }
+        return result
     }
 
     private static func audit(_ decision: AuthRoutingDecision) {

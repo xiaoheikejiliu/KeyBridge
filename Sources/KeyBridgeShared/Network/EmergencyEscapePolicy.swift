@@ -76,7 +76,8 @@ public struct EscapeRequest: Sendable {
 public enum EscapeReason: String, Sendable { case safeMode, adminBypassAccount, adminLocalTrigger }
 public enum EscapeEvaluator {
     public static func isSafeMode(_ arguments: String) -> Bool {
-        arguments.split(whereSeparator: \.isWhitespace).contains("-x")
+        arguments.utf8.split { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A }
+            .contains { $0.elementsEqual("-x".utf8) }
     }
     public static func evaluate(username: String, policy: EmergencyEscapePolicy, request: EscapeRequest,
                                 safeMode: Bool) -> EscapeReason? {
