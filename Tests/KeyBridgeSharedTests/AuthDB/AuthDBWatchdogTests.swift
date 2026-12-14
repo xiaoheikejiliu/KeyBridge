@@ -1,7 +1,7 @@
 import Foundation
 import os
 import XCTest
-@testable import KeyBridgeShared
+@_spi(Daemon) @testable import KeyBridgeShared
 
 private enum FixtureError: Error { case failed }
 
@@ -192,6 +192,37 @@ final class AuthDBWatchdogTests: XCTestCase {
         restart.cancel()
         await restart.value
         XCTAssertEqual(runner.writes.withLock { $0 }, 1)
+    }
+
+    func testReadOnlyWatchdogAndAgentXPCShareHealthWithoutLosingFields() async throws {
+        let root = try temporaryRoot(self)
+        let file = root.appendingPathComponent("health.json")
+        let aggregator = MDMHealthAggregator(clientVersion: "0.1.0", reporter: .init(destination: file))
+        let server = AnonymousServer(aggregator: aggregator)
+        defer { server.listener.invalidate() }
+        let runner = FakeConsole(fault: .denied)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: root.appendingPathComponent("never"))
+        let client = server.client()
+        let report = try AgentHealthReport(kerberosStatus: .expired, passwordDaysRemaining: 0,
+                                           networkMode: .offline, recentErrorCode: .syncFailed)
+        async let agent: Void = client.reportAgentHealth(report)
+        let event = await watchdog.checkNow()
+        XCTAssertEqual(event.status, .writeDenied)
+        try aggregator.update(authDB: event)
+        try await agent
+        let snapshot = try MDMExtensionAttribute.read(from: file)
+        XCTAssertEqual(snapshot.kerberosStatus, .expired)
+        XCTAssertEqual(snapshot.passwordDaysRemaining, 0)
+        XCTAssertEqual(snapshot.networkMode, .offline)
+        XCTAssertEqual(snapshot.authDBStatus, .drifted)
+        XCTAssertEqual(Set(snapshot.recentErrorCodes), [.authDBMismatch, .syncFailed])
+        XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+
+        // 读失败不能被当成首次发布，也不能覆盖损坏文件。
+        let invalid = Data("invalid".utf8)
+        try invalid.write(to: file)
+        XCTAssertThrowsError(try aggregator.update(authDB: event))
+        XCTAssertEqual(try Data(contentsOf: file), invalid)
     }
 
     func testDelayedStartCanCancelWithoutReading() async throws {
