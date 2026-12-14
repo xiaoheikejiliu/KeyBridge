@@ -1,18 +1,25 @@
 #include <Security/AuthorizationPlugin.h>
 #include <Security/SecBase.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern int32_t KeyBridgeMatchesMechanism(const char *identifier);
+extern void *KeyBridgeMechanismCreate(const char *identifier,
+                                      const AuthorizationCallbacks *callbacks,
+                                      AuthorizationEngineRef engine,
+                                      int32_t hasContextIO);
+extern void KeyBridgeMechanismInvoke(void *handle);
+extern OSStatus KeyBridgeMechanismDeactivate(void *handle);
+extern void KeyBridgeMechanismDestroy(void *handle);
 
-// 只保留完成本机制所需的回调。宿主不是受信凭据会话，不读取或改写用户上下文。
 typedef struct {
-    OSStatus (*result)(AuthorizationEngineRef, AuthorizationResult);
-    OSStatus (*deactivated)(AuthorizationEngineRef);
+    AuthorizationCallbacks callbacks;
 } Plugin;
 
 typedef struct {
-    Plugin callbacks;
+    AuthorizationCallbacks callbacks;
     AuthorizationEngineRef engine;
+    void *swiftHandle;
 } Mechanism;
 
 static OSStatus destroyPlugin(AuthorizationPluginRef plugin) {
@@ -22,29 +29,45 @@ static OSStatus destroyPlugin(AuthorizationPluginRef plugin) {
 
 static OSStatus createMechanism(AuthorizationPluginRef plugin, AuthorizationEngineRef engine,
                                 AuthorizationMechanismId identifier, AuthorizationMechanismRef *output) {
+    if (!output) return errSecParam;
     *output = NULL;
-    if (!KeyBridgeMatchesMechanism(identifier)) return errSecParam;
-    Mechanism *mechanism = malloc(sizeof(*mechanism));
+    if (!plugin || !engine || !identifier || !KeyBridgeMatchesMechanism(identifier)) return errSecParam;
+    Mechanism *mechanism = calloc(1, sizeof(*mechanism));
     if (!mechanism) return errSecAllocate;
-    mechanism->callbacks = *(const Plugin *)plugin;
+    mechanism->callbacks = ((const Plugin *)plugin)->callbacks;
     mechanism->engine = engine;
+    int32_t hasIO = (mechanism->callbacks.GetContextValue != NULL &&
+                     mechanism->callbacks.GetHintValue != NULL &&
+                     mechanism->callbacks.SetHintValue != NULL) ? 1 : 0;
+    mechanism->swiftHandle = KeyBridgeMechanismCreate(identifier, &mechanism->callbacks, engine, hasIO);
+    if (!mechanism->swiftHandle) {
+        free(mechanism);
+        return errSecAllocate;
+    }
     *output = mechanism;
     return errSecSuccess;
 }
 
 static OSStatus invoke(AuthorizationMechanismRef ref) {
-    // 每次 Invoke 都同步提交一次，无网络、UI 或待取消任务。仍由下游验证本地密码。
-    const Mechanism *mechanism = ref;
-    return mechanism->callbacks.result(mechanism->engine, kAuthorizationResultAllow);
+    if (!ref) return errSecParam;
+    Mechanism *mechanism = (Mechanism *)ref;
+    KeyBridgeMechanismInvoke(mechanism->swiftHandle);
+    return errSecSuccess;
 }
 
 static OSStatus deactivate(AuthorizationMechanismRef ref) {
-    // 没有挂起结果；重复 SetResult 会破坏系统回调契约。
-    const Mechanism *mechanism = ref;
-    return mechanism->callbacks.deactivated(mechanism->engine);
+    if (!ref) return errSecParam;
+    Mechanism *mechanism = (Mechanism *)ref;
+    return KeyBridgeMechanismDeactivate(mechanism->swiftHandle);
 }
 
-static OSStatus destroyMechanism(AuthorizationMechanismRef mechanism) {
+static OSStatus destroyMechanism(AuthorizationMechanismRef ref) {
+    if (!ref) return errSecParam;
+    Mechanism *mechanism = (Mechanism *)ref;
+    if (mechanism->swiftHandle) {
+        KeyBridgeMechanismDestroy(mechanism->swiftHandle);
+        mechanism->swiftHandle = NULL;
+    }
     free(mechanism);
     return errSecSuccess;
 }
@@ -61,12 +84,13 @@ static const AuthorizationPluginInterface interface = {
 __attribute__((visibility("default")))
 OSStatus AuthorizationPluginCreate(const AuthorizationCallbacks *callbacks, AuthorizationPluginRef *output,
                                    const AuthorizationPluginInterface **outInterface) {
+    if (!output || !outInterface) return errSecParam;
     *output = NULL;
     *outInterface = NULL;
-    Plugin *plugin = malloc(sizeof(*plugin));
+    if (!callbacks || !callbacks->SetResult || !callbacks->DidDeactivate) return errSecParam;
+    Plugin *plugin = calloc(1, sizeof(*plugin));
     if (!plugin) return errSecAllocate;
-    plugin->result = callbacks->SetResult;
-    plugin->deactivated = callbacks->DidDeactivate;
+    plugin->callbacks = *callbacks;
     *output = plugin;
     *outInterface = &interface;
     return errSecSuccess;

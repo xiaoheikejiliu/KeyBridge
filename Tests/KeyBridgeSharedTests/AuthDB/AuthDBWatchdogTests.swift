@@ -1,12 +1,13 @@
 import Foundation
 import os
 import XCTest
-@testable import KeyBridgeShared
+@_spi(Daemon) @testable import KeyBridgeShared
 
 private enum FixtureError: Error { case failed }
 
 private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
     enum Fault { case read, denied, write, failedAfterCommit, signatureChanged, concurrentChange, ignored, lostMetadata }
+    private let gate: AuthDBRepairGate?
     private let failure: SystemPluginSignatureVerifier.Failure?
     var verifier: any PluginSignatureVerifier { self }
     let steps = OSAllocatedUnfairLock(initialState: [String]())
@@ -16,7 +17,8 @@ private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
     let writes = OSAllocatedUnfairLock(initialState: 0)
 
     init(_ data: Data = ConsoleFixture.xml(), fault: Fault? = nil,
-         failure: SystemPluginSignatureVerifier.Failure? = nil) {
+         failure: SystemPluginSignatureVerifier.Failure? = nil, gate: AuthDBRepairGate? = nil) {
+        self.gate = gate
         self.failure = failure
         self.fault = fault
         xml = OSAllocatedUnfairLock(initialState: data)
@@ -39,23 +41,31 @@ private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
     }
 
     func requireWriteAccess() throws {
+        try gate?.withAuthorization {}
         if fault == .denied { throw AuthDBCommandRunner.Failure.unauthorized }
     }
 
     func commit(_ request: AuthDBVerifiedWrite<FakeConsole>) throws {
         let rule = request.target
-        steps.withLock { $0.append("write") }
-        writes.withLock { $0 += 1 }
-        switch fault {
-        case .write: throw FixtureError.failed
-        case .failedAfterCommit:
-            xml.withLock { $0 = rule.xml }
-            throw AuthDBCommandRunner.Failure.commandFailed
-        case .ignored: break
-        case .lostMetadata:
-            let changed = String(decoding: rule.xml, as: UTF8.self).replacingOccurrences(of: "future", with: "lost")
-            xml.withLock { $0 = Data(changed.utf8) }
-        default: xml.withLock { $0 = rule.xml }
+        let performWrite: @Sendable () throws -> Void = {
+            self.steps.withLock { $0.append("write") }
+            self.writes.withLock { $0 += 1 }
+            switch self.fault {
+            case .write: throw FixtureError.failed
+            case .failedAfterCommit:
+                self.xml.withLock { $0 = rule.xml }
+                throw AuthDBCommandRunner.Failure.commandFailed
+            case .ignored: break
+            case .lostMetadata:
+                let changed = String(decoding: rule.xml, as: UTF8.self).replacingOccurrences(of: "future", with: "lost")
+                self.xml.withLock { $0 = Data(changed.utf8) }
+            default: self.xml.withLock { $0 = rule.xml }
+            }
+        }
+        if let gate {
+            try gate.withAuthorization(performWrite)
+        } else {
+            try performWrite()
         }
     }
 }
@@ -82,6 +92,68 @@ private final class InspectionClock: RenewalClock {
 
 final class AuthDBWatchdogTests: XCTestCase {
     private typealias F = ConsoleFixture
+
+    func testManagedGateChangesWithoutRestartAndRevokesOnInvalidSnapshot() async throws {
+        let credential = OSAllocatedUnfairLock(initialState: true)
+        let gate = AuthDBRepairGate { credential.withLock { $0 } }
+        let runner = FakeConsole(gate: gate)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: try temporaryRoot(self).appendingPathComponent("backup"))
+        func snapshot(_ values: [String: Any], forced: Bool = true) -> ConfigSnapshot {
+            let parsed = KeyBridgeConfig.parse(values)
+            return .init(config: parsed.config, forcedKeys: forced ? [.authDBRepairEnabled] : [], issues: parsed.issues)
+        }
+        let enabled = snapshot(["authDBRepairEnabled": true])
+        let disabled = snapshot(["authDBRepairEnabled": false])
+        let failed = snapshot(["authDBRepairEnabled": true, "ldapsPort": -1])
+        let local = snapshot(["authDBRepairEnabled": true], forced: false)
+        for (input, uid, status): (ConfigSnapshot, uid_t, AuthDBHealthSnapshot.Status) in [
+            (enabled, 0, .healed), (disabled, 0, .writeDenied), (enabled, 0, .healed),
+            (failed, 0, .writeDenied), (local, 0, .writeDenied), (enabled, 501, .writeDenied)
+        ] {
+            runner.simulateOTA()
+            gate.update(input, euid: uid)
+            let event = await watchdog.checkNow()
+            XCTAssertEqual(event.status, status)
+            if status == .writeDenied { XCTAssertNil(event.snapshotPath) }
+        }
+        gate.update(enabled, euid: 0)
+        credential.withLock { $0 = false }
+        let revoked = await watchdog.checkNow()
+        XCTAssertEqual(revoked.status, .writeDenied)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 2)
+    }
+
+    func testRepairGateReverifiesFullManagedSnapshotAtWriteTime() async throws {
+        let goodSnapshot: ConfigSnapshot = {
+            let parsed = KeyBridgeConfig.parse(["authDBRepairEnabled": true])
+            return .init(config: parsed.config, forcedKeys: [.authDBRepairEnabled], issues: parsed.issues)
+        }()
+        let brokenSnapshot: ConfigSnapshot = {
+            let parsed = KeyBridgeConfig.parse([:], failedKeys: [.kdcOverrides])
+            return .init(config: parsed.config, forcedKeys: [.authDBRepairEnabled], issues: parsed.issues)
+        }()
+        // 前两次（requireWriteAccess）放行，第三次正好在最终 commit 启动闭包边界失效；随后恢复正常可自愈。
+        let readCount = OSAllocatedUnfairLock(initialState: 0)
+        let gate = AuthDBRepairGate(
+            authorized: { true },
+            readManagedSnapshot: {
+                let n = readCount.withLock { $0 += 1; return $0 }
+                return n == 3 ? brokenSnapshot : goodSnapshot
+            },
+            effectiveUID: { 0 }
+        )
+        let runner = FakeConsole(gate: gate)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: try temporaryRoot(self).appendingPathComponent("fresh"))
+        gate.update(goodSnapshot, euid: 0)
+        runner.simulateOTA()
+        let denied = await watchdog.checkNow()
+        XCTAssertEqual(denied.status, .writeDenied)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+        // 瞬时读取故障恢复后，下一次巡检无需重复回调也能正常自愈。
+        let healed = await watchdog.checkNow()
+        XCTAssertEqual(healed.status, .healed)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 1)
+    }
 
     func testBadSignatureOrPathBlocksBeforeAnyWriteEvenWhenChainHealthy() async throws {
         let root = try temporaryRoot(self)
@@ -192,6 +264,37 @@ final class AuthDBWatchdogTests: XCTestCase {
         restart.cancel()
         await restart.value
         XCTAssertEqual(runner.writes.withLock { $0 }, 1)
+    }
+
+    func testReadOnlyWatchdogAndAgentXPCShareHealthWithoutLosingFields() async throws {
+        let root = try temporaryRoot(self)
+        let file = root.appendingPathComponent("health.json")
+        let aggregator = MDMHealthAggregator(clientVersion: "0.1.0", reporter: .init(destination: file))
+        let server = AnonymousServer(aggregator: aggregator)
+        defer { server.listener.invalidate() }
+        let runner = FakeConsole(fault: .denied)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: root.appendingPathComponent("never"))
+        let client = server.client()
+        let report = try AgentHealthReport(kerberosStatus: .expired, passwordDaysRemaining: 0,
+                                           networkMode: .offline, recentErrorCode: .syncFailed)
+        async let agent: Void = client.reportAgentHealth(report)
+        let event = await watchdog.checkNow()
+        XCTAssertEqual(event.status, .writeDenied)
+        try aggregator.update(authDB: event)
+        try await agent
+        let snapshot = try MDMExtensionAttribute.read(from: file)
+        XCTAssertEqual(snapshot.kerberosStatus, .expired)
+        XCTAssertEqual(snapshot.passwordDaysRemaining, 0)
+        XCTAssertEqual(snapshot.networkMode, .offline)
+        XCTAssertEqual(snapshot.authDBStatus, .drifted)
+        XCTAssertEqual(Set(snapshot.recentErrorCodes), [.authDBMismatch, .syncFailed])
+        XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+
+        // 读失败不能被当成首次发布，也不能覆盖损坏文件。
+        let invalid = Data("invalid".utf8)
+        try invalid.write(to: file)
+        XCTAssertThrowsError(try aggregator.update(authDB: event))
+        XCTAssertEqual(try Data(contentsOf: file), invalid)
     }
 
     func testDelayedStartCanCancelWithoutReading() async throws {

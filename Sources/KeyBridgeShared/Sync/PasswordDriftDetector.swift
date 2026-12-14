@@ -31,15 +31,21 @@ public struct PasswordDriftDetector: Sendable {
 struct SyncAccount {
     let record: ODRecordRef
     let uid: uid_t
+    let gid: gid_t
     let home: String
     let guid: UUID?
 
     static func lookup(_ username: String) throws -> SyncAccount? {
+        try lookup(username, requireCallerMatch: true)
+    }
+
+    static func lookup(_ username: String, requireCallerMatch: Bool) throws -> SyncAccount? {
         try LocalAccountPolicy.validate(username: username)
         let path = LocalAccountPolicy.localNode
         let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
                     kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
-                    kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID] as CFArray
+                    kODAttributeTypePrimaryGroupID, kODAttributeTypeUserShell,
+                    kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID] as CFArray
         guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
               let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
               ODNodeGetName(node)?.takeUnretainedValue() as String? == path else {
@@ -53,13 +59,17 @@ struct SyncAccount {
         guard ODRecordGetRecordType(record)?.takeUnretainedValue() as String? == kODRecordTypeUsers,
               let name = ODRecordGetRecordName(record)?.takeUnretainedValue(),
               let details = ODRecordCopyDetails(record, keys, nil)?.takeRetainedValue() as NSDictionary?,
-              let home = (details[kODAttributeTypeNFSHomeDirectory] as? [String])?.first else {
+              let home = (details[kODAttributeTypeNFSHomeDirectory] as? [String])?.first,
+              let gids = details[kODAttributeTypePrimaryGroupID] as? [String], gids.count == 1,
+              let gid = gid_t(gids[0]), String(gid) == gids[0], gid > 0, gid <= Int32.max else {
             throw KeyBridgeXPCError.accountNotAllowed
         }
+        // 只读漂移验证可能运行在 _securityagent（UID 92）；写路径始终保持调用者 UID 一致性校验。
+        let caller = requireCallerMatch ? geteuid() : 0
         let uid = try LocalAccountPolicy.authorize(username: username, recordName: name as String,
-                                                   attributes: details, callerUID: geteuid())
+                                                   attributes: details, callerUID: caller)
         let ids = details[kODAttributeTypeGUID] as? [String]
-        return SyncAccount(record: record, uid: uid, home: home,
+        return SyncAccount(record: record, uid: uid, gid: gid, home: home,
                            guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil)
     }
 }
@@ -69,7 +79,7 @@ public struct OpenDirectoryPasswordVerifier: LocalPasswordVerifier {
 
     public func verify(username: String, password: SecureBuffer) throws -> PasswordDrift {
         defer { password.wipe() }
-        guard let account = try SyncAccount.lookup(username) else { return .localAccountMissing }
+        guard let account = try SyncAccount.lookup(username, requireCallerMatch: false) else { return .localAccountMissing }
         var status = PasswordDrift.indeterminate
         try password.withConsumedPassword { value in
             var failure: Unmanaged<CFError>?

@@ -1,8 +1,11 @@
 import Foundation
 
-public enum LoginMechanism {
-    public static let identifier = "login"
-    public static let name = "KeyBridgeAuth:" + identifier
+public enum LoginMechanism: String, Sendable {
+    case login, apply
+
+    public var policyName: String {
+        "KeyBridgeAuth:" + rawValue + (self == .apply ? ",privileged" : "")
+    }
 }
 
 /// allow 只结束本机制，不能替代后续的系统本地认证。

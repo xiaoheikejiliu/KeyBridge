@@ -28,6 +28,11 @@ public actor AuthDBWatchdog {
                   clock: clock, interval: interval)
     }
 
+    @_spi(Daemon) public init(managedGate: AuthDBRepairGate) {
+        self.init(runner: AuthDBCommandRunner(authorization: nil, managedGate: managedGate),
+                  directory: URL(fileURLWithPath: "/private/var/backups/KeyBridgeAuthDB", isDirectory: true))
+    }
+
     init(policy: AuthDBPolicy = .standard, runner: any AuthDBRunning,
          directory: URL, clock: any RenewalClock = SystemRenewalClock(), interval: Duration = .seconds(60)) {
         self.policy = policy

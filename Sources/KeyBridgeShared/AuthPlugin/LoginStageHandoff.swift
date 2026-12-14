@@ -1,0 +1,732 @@
+import Darwin
+import Foundation
+import OpenDirectory
+
+/// 两段式 AuthorizationPlugin（login → apply,privileged）仅在当次授权引擎内存中使用的 volatile 键名。
+/// 绝不落盘、绝不进日志、绝不经 XPC 发送；apply 结束或机制销毁时必须立即覆盖清空。
+public enum LoginEngineHintKey {
+    public static let stageIntent = "com.keybridge.auth.stage-intent"
+    public static let oldCredential = "com.keybridge.auth.old-credential"
+    public static let environmentUsername = "username"
+    public static let environmentPassword = "password"
+    public static let maxIntentBytes = 1024
+}
+
+/// 抽象 Apple AuthorizationCallbacks 的最小 I/O 边界，便于脱离 SecurityAgent/authorizationhost 做完整隔离测试。
+public protocol LoginEngineIO: Sendable {
+    func readContextString(key: String) -> String?
+    func readContextSecret(key: String) throws -> SecureBuffer?
+    func readHintData(key: String) -> Data?
+    func writeHintData(key: String, data: Data) throws
+    func readHintSecret(key: String) throws -> SecureBuffer?
+    func writeHintSecret(key: String, secret: SecureBuffer) throws
+    @discardableResult func clearHint(key: String) -> Bool
+    /// 在单一原子边界内写入全部交接 Hint 并提交 SetResult(.allow)；任一步骤或截止失败立即清零 Hint 并返回 false。
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool
+    func setResult(_ result: LoginResult)
+}
+
+public extension LoginEngineIO {
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool {
+        guard DispatchTime.now() < deadline, !Task.isCancelled else { return false }
+        do {
+            if let oldSecret {
+                guard oldSecret.validSyncInput else { return false }
+                try writeHintSecret(key: LoginEngineHintKey.oldCredential, secret: oldSecret)
+            }
+            guard DispatchTime.now() < deadline, !Task.isCancelled else {
+                _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                return false
+            }
+            try writeHintData(key: LoginEngineHintKey.stageIntent, data: intentData)
+            guard DispatchTime.now() < deadline, !Task.isCancelled else {
+                _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                _ = clearHint(key: LoginEngineHintKey.stageIntent)
+                return false
+            }
+            setResult(.allow)
+            return true
+        } catch {
+            _ = clearHint(key: LoginEngineHintKey.oldCredential)
+            _ = clearHint(key: LoginEngineHintKey.stageIntent)
+            return false
+        }
+    }
+}
+
+public enum LoginOldPasswordChoice: Sendable {
+    case confirmed(SecureBuffer)
+    case archiveAndRebuild
+    /// 用户主动点击取消。
+    case cancelled
+    /// 输入为空、内存锁页失败、超时或内部异常，必须 fail-open 降级为原生登录，绝不能冒充用户取消。
+    case failed
+}
+
+public protocol LoginOldPasswordPrompting: Sendable {
+    func prompt(username: String, allowArchive: Bool, deadline: DispatchTime) async -> LoginOldPasswordChoice
+}
+
+/// 仅记录最小操作提示（不包含口令，也不包含组成员或授权声明——特权 apply 必须独立向 AD 复验身份与组成员）。
+struct LoginStageIntent: Codable, Equatable, Sendable {
+    enum Action: String, Codable, Sendable {
+        case syncReencrypt
+        case syncArchive
+        case jitProvision
+    }
+
+    static let maxEncodedBytes = 1024
+
+    let version: Int
+    let action: Action
+    let username: String
+    let deadlineUptimeNanoseconds: UInt64
+
+    init(action: Action, username: String, deadline: DispatchTime) {
+        self.version = 1
+        self.action = action
+        self.username = username
+        self.deadlineUptimeNanoseconds = deadline.uptimeNanoseconds
+    }
+
+    func encode() throws -> Data {
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= Self.maxEncodedBytes else { throw KeyBridgeXPCError.invalidReply }
+        return data
+    }
+
+    static func decode(_ data: Data) -> Self? {
+        guard !data.isEmpty, data.count <= maxEncodedBytes,
+              let intent = try? JSONDecoder().decode(Self.self, from: data),
+              intent.version == 1,
+              (try? LocalAccountPolicy.validate(username: intent.username)) != nil else { return nil }
+        return intent
+    }
+}
+
+/// 只读查询本机 /Local/Default 账号与 /Users 主目录，供 JIT 建号规划与本地管理员逃生判定使用。
+public enum LocalDirectoryInspector {
+    public static func isLocalAdministrator(username: String) -> Bool {
+        guard (try? LocalAccountPolicy.validate(username: username)) != nil else { return false }
+        let path = LocalAccountPolicy.localNode
+        guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
+              let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
+              ODNodeGetName(node)?.takeUnretainedValue() as String? == path else { return false }
+        let keys = [kODAttributeTypeGroupMembership, kODAttributeTypePrimaryGroupID] as CFArray
+        guard let group = ODNodeCopyRecord(node, kODRecordTypeGroups, "admin" as CFString, keys, nil)?.takeRetainedValue(),
+              ODRecordGetRecordName(group)?.takeUnretainedValue() as String? == "admin",
+              let details = ODRecordCopyDetails(group, keys, nil)?.takeRetainedValue() as NSDictionary?,
+              details[kODAttributeTypePrimaryGroupID] as? [String] == ["80"],
+              let members = details[kODAttributeTypeGroupMembership] as? [String] else { return false }
+        return members.contains(username)
+    }
+
+    public static func localSnapshot() throws -> JITLocalSnapshot {
+        let keys = [kODAttributeTypeRecordName, kODAttributeTypeUniqueID, kODAttributeTypeNFSHomeDirectory]
+        let local = try ODNode(session: ODSession.default(), name: LocalAccountPolicy.localNode)
+        let query = try ODQuery(node: local, forRecordTypes: kODRecordTypeUsers, attribute: nil,
+                                matchType: ODMatchType(kODMatchAny), queryValues: nil,
+                                returnAttributes: keys, maximumResults: 0)
+        guard let records = try query.resultsAllowingPartial(false) as? [ODRecord], !records.isEmpty else {
+            throw KeyBridgeXPCError.serviceUnavailable
+        }
+        var users: [String: uid_t] = [:]
+        var usedUIDs = Set<uid_t>()
+        var homes = Set<String>()
+        for record in records {
+            let details = try record.recordDetails(forAttributes: keys)
+            let names = (details[keys[0]] as? [String]) ?? []
+            if let ids = details[keys[1]] as? [String], ids.count == 1, let uid = uid_t(ids[0]) {
+                usedUIDs.insert(uid)
+                for name in names { users[name.lowercased()] = uid }
+            }
+            if let paths = details[keys[2]] as? [String] {
+                for home in paths { homes.insert(home) }
+            }
+        }
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: "/Users") {
+            for entry in entries where !entry.hasPrefix(".") {
+                homes.insert("/Users/" + entry)
+            }
+        }
+        return JITLocalSnapshot(users: users, usedUIDs: usedUIDs, homes: homes)
+    }
+}
+
+/// 编排原生两段式登录插件：
+/// - `runLogin`（SecurityAgent 非特权）：仅评估前置路由、AD 认证与漂移 UI，后台任务不直接写引擎 Hint；
+///   仅由主协程在未超时、未取消的单一提交边界上原子写入 Hint。
+/// - `runApply`（authorizationhost root）：绝不信任非特权 Hint 里的权限或认证声明，在独立硬截止看门狗内
+///   亲自向受管 AD 复验 Kerberos（及 JIT 的权威 LDAPS 组成员），完成后立刻清空全部私有 Hint 与内存缓冲区。
+public struct LoginStageController: Sendable {
+    private let loadSnapshot: @Sendable () -> ConfigSnapshot
+    private let makeRouting: @Sendable () -> AuthRoutingDecisionEngine
+    private let kerberos: @Sendable (String, KeyBridgeConfig, TimeInterval) throws -> any KerberosClient
+    private let directory: @Sendable (KeyBridgeConfig) throws -> any LDAPClient
+    private let driftDetector: PasswordDriftDetector
+    private let isLocalAdmin: @Sendable (String) -> Bool
+    private let localSnapshot: @Sendable () throws -> JITLocalSnapshot
+    private let jitBackend: LoginJITBackend
+    private let makeSyncBackend: @Sendable (LoginWriteWindow) -> LoginSyncBackend
+    private let authorizeJIT: @Sendable (JITAccountPlan) -> JITWriteAuthorization?
+    private let resetPolicy: KeychainResetPolicy
+    private let effectiveUID: @Sendable () -> uid_t
+    private let audit: AuditCollector
+
+    private struct PendingHandoff: Sendable {
+        let intent: LoginStageIntent
+        let oldSecret: SecureBuffer?
+
+        func wipe() { oldSecret?.wipe() }
+    }
+
+    private struct LoginEvaluation: Sendable {
+        let result: LoginResult
+        let event: AuditEvent
+        let handoff: PendingHandoff?
+    }
+
+    public init(resetPolicy: KeychainResetPolicy = .deny, audit: AuditCollector = .shared) {
+        self.init(
+            loadSnapshot: { AuthDBRepairGate.liveManagedSnapshot() },
+            makeRouting: { AuthRoutingDecisionEngine() },
+            kerberos: { principal, config, remaining in
+                let effectiveTimeout = max(0.05, min(config.networkTimeout, remaining))
+                var dict: [String: Any] = [
+                    "kdcOverrides": config.kdcOverrides,
+                    "ldapsPort": config.ldapsPort,
+                    "networkTimeout": effectiveTimeout,
+                ]
+                if let adDomain = config.adDomain { dict["adDomain"] = adDomain }
+                if let kerberosRealm = config.kerberosRealm { dict["kerberosRealm"] = kerberosRealm }
+                if let ldapsHost = config.ldapsHost { dict["ldapsHost"] = ldapsHost }
+                let parsed = KeyBridgeConfig.parse(dict).config
+                return try GSSKerberosClient(principal: principal, config: parsed)
+            },
+            directory: { try SystemLDAPClient(config: $0) },
+            driftDetector: PasswordDriftDetector(),
+            isLocalAdmin: { LocalDirectoryInspector.isLocalAdministrator(username: $0) },
+            localSnapshot: { try LocalDirectoryInspector.localSnapshot() },
+            jitBackend: LoginJITBackend(runner: SystemJITCommandRunner(), directory: JITOpenDirectory(),
+                                        effectiveUID: { geteuid() }, lane: LoginJITBackend.sharedLane),
+            makeSyncBackend: { window in
+                LoginSyncBackend(verifier: OpenDirectoryPasswordVerifier(),
+                                 updater: RootWindowedLocalUpdater(),
+                                 keychain: PrivilegedUserKeychainAdapter(beforeCommit: { (try? window.check()) != nil }),
+                                 fileVault: SystemFileVaultVerifier(refresher: nil),
+                                 resetPolicy: resetPolicy)
+            },
+            authorizeJIT: { JITWriteAuthorization.acquireForAuthPlugin(for: $0) },
+            resetPolicy: resetPolicy,
+            effectiveUID: { geteuid() },
+            audit: audit
+        )
+    }
+
+    init(loadSnapshot: @escaping @Sendable () -> ConfigSnapshot,
+         makeRouting: @escaping @Sendable () -> AuthRoutingDecisionEngine,
+         kerberos: @escaping @Sendable (String, KeyBridgeConfig, TimeInterval) throws -> any KerberosClient,
+         directory: @escaping @Sendable (KeyBridgeConfig) throws -> any LDAPClient,
+         driftDetector: PasswordDriftDetector,
+         isLocalAdmin: @escaping @Sendable (String) -> Bool,
+         localSnapshot: @escaping @Sendable () throws -> JITLocalSnapshot,
+         jitBackend: LoginJITBackend,
+         makeSyncBackend: @escaping @Sendable (LoginWriteWindow) -> LoginSyncBackend,
+         authorizeJIT: @escaping @Sendable (JITAccountPlan) -> JITWriteAuthorization?,
+         resetPolicy: KeychainResetPolicy = .deny,
+         effectiveUID: @escaping @Sendable () -> uid_t = { geteuid() },
+         audit: AuditCollector = .shared) {
+        self.loadSnapshot = loadSnapshot
+        self.makeRouting = makeRouting
+        self.kerberos = kerberos
+        self.directory = directory
+        self.driftDetector = driftDetector
+        self.isLocalAdmin = isLocalAdmin
+        self.localSnapshot = localSnapshot
+        self.jitBackend = jitBackend
+        self.makeSyncBackend = makeSyncBackend
+        self.authorizeJIT = authorizeJIT
+        self.resetPolicy = resetPolicy
+        self.effectiveUID = effectiveUID
+        self.audit = audit
+    }
+
+    public func runLogin(io: any LoginEngineIO, prompt: any LoginOldPasswordPrompting) async {
+        // 先清空陈旧私有键，防止上一次中断登录的上下文被误复用。
+        _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
+        _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+
+        var result: LoginResult = .allow
+        var event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .internalFailure)
+        var handoffCommitted = false
+        var secret: SecureBuffer?
+        defer {
+            secret?.wipe()
+            if !handoffCommitted {
+                if Task.isCancelled {
+                    result = .allow
+                    event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
+                }
+                _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
+                _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+                io.setResult(result)
+            }
+            audit.record(event)
+        }
+
+        guard let username = io.readContextString(key: LoginEngineHintKey.environmentUsername),
+              (try? LocalAccountPolicy.validate(username: username)) != nil else {
+            return
+        }
+        let snapshot = loadSnapshot()
+        let escapePolicy = snapshot.config.makeEmergencyEscapePolicy()
+        let escapeRequest = EscapeRequest(isLocalAdministrator: isLocalAdmin(username))
+        let routing = makeRouting()
+        let route = await routing.route(username: username, snapshot: snapshot,
+                                        policy: escapePolicy, request: escapeRequest)
+        switch route {
+        case .localEscape:
+            result = .allow
+            event = AuditEvent(kind: .emergencyEscape, outcome: .degraded)
+            return
+        case .fallbackToLocal(let reason):
+            result = .allow
+            event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: Self.auditCode(for: reason))
+            return
+        case let .authenticateWithAD(_, budget):
+            guard let realm = snapshot.config.kerberosRealm,
+                  let loaded = try? io.readContextSecret(key: LoginEngineHintKey.environmentPassword),
+                  loaded.validSyncInput else {
+                return
+            }
+            secret = loaded
+            // 后台工作任务不持有 LoginEngineIO，杜绝超时后迟到写 Hint。
+            let outcome = await AuthRoutingDecisionEngine.executeWithFallback(budget: budget) { remaining in
+                await self.evaluateLogin(username: username, realm: realm, secret: loaded, snapshot: snapshot,
+                                         budget: budget, remaining: remaining, prompt: prompt)
+            }
+            switch outcome {
+            case .fallbackToLocal:
+                result = .allow
+                event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
+            case let .completed(evaluation):
+                defer { evaluation.handoff?.wipe() }
+                guard !budget.expired, !Task.isCancelled else {
+                    result = .allow
+                    event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
+                    return
+                }
+                if let pending = evaluation.handoff {
+                    if commitHandoff(pending, to: io, budget: budget) {
+                        handoffCommitted = true
+                        result = evaluation.result
+                        event = evaluation.event
+                    } else {
+                        result = .allow
+                        event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .internalFailure)
+                    }
+                } else {
+                    result = evaluation.result
+                    event = evaluation.event
+                }
+            }
+        }
+    }
+
+    public func runApply(io: any LoginEngineIO) async {
+        let buffers = LoginSessionBuffers()
+        var event: AuditEvent?
+        defer {
+            buffers.invalidate()
+            _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+            _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
+            io.setResult(.allow)
+            if let event { audit.record(event) }
+        }
+
+        // 无意图时零副作用、不初始化网络观察器、立即同步安全放行。
+        guard let rawIntent = io.readHintData(key: LoginEngineHintKey.stageIntent),
+              let intent = LoginStageIntent.decode(rawIntent) else {
+            return
+        }
+        guard effectiveUID() == 0 else {
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .unauthorizedCaller)
+            return
+        }
+        guard let contextUser = io.readContextString(key: LoginEngineHintKey.environmentUsername),
+              contextUser == intent.username else {
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .policyRejected)
+            return
+        }
+        let now = DispatchTime.now()
+        guard intent.deadlineUptimeNanoseconds > now.uptimeNanoseconds else {
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .timedOut)
+            return
+        }
+        let maxDeadline = now + .seconds(5)
+        let clampedUptime = min(intent.deadlineUptimeNanoseconds, maxDeadline.uptimeNanoseconds)
+        let remainingSeconds = Double(clampedUptime - now.uptimeNanoseconds) / 1e9
+        guard remainingSeconds > 0.05 else {
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .timedOut)
+            return
+        }
+        let budget = LoginBudget(remainingSeconds)
+        let window = LoginWriteWindow(deadline: budget.deadline, buffers: buffers)
+
+        let snapshot = loadSnapshot()
+        guard snapshot.issues.isEmpty, let realm = snapshot.config.kerberosRealm else {
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .invalidConfiguration)
+            return
+        }
+
+        // 在进入后台工作前由当前协程一次性取出输入并立即清空引擎 Hint，避免任何后台访问或残留。
+        guard let newSecret = try? io.readContextSecret(key: LoginEngineHintKey.environmentPassword),
+              newSecret.validSyncInput else {
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .internalFailure)
+            return
+        }
+        do { try buffers.register(newSecret) } catch {
+            newSecret.wipe()
+            event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .internalFailure)
+            return
+        }
+        defer { buffers.release(newSecret) }
+
+        var oldSecret: SecureBuffer?
+        if intent.action == .syncReencrypt {
+            guard let loaded = try? io.readHintSecret(key: LoginEngineHintKey.oldCredential),
+                  loaded.validSyncInput else {
+                event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed)
+                return
+            }
+            do { try buffers.register(loaded) } catch {
+                loaded.wipe()
+                event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .internalFailure)
+                return
+            }
+            oldSecret = loaded
+        }
+        defer { if let oldSecret { buffers.release(oldSecret) } }
+
+        // 取出凭据后第一时间清除引擎内的旧口令与意图 Hint。
+        _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+        _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
+
+        let capturedOldSecret = oldSecret
+        // 外层独立硬截止保护：即使底层同步原生调用卡住，也能按预算返回 fail-open .allow 并撤销缓冲区资格。
+        let outcome = await AuthRoutingDecisionEngine.executeWithFallback(budget: budget) { remaining in
+            await self.executeApply(intent: intent, realm: realm, snapshot: snapshot,
+                                    newSecret: newSecret, oldSecret: capturedOldSecret,
+                                    window: window, buffers: buffers, remaining: remaining)
+        }
+        switch outcome {
+        case .fallbackToLocal:
+            buffers.invalidate()
+            let kind: AuditEventKind = intent.action == .jitProvision ? .jitProvision : .passwordSync
+            event = AuditEvent(kind: kind, outcome: .degraded, errorCode: .timedOut)
+        case let .completed(appliedEvent):
+            event = appliedEvent
+        }
+    }
+
+    private func commitHandoff(_ pending: PendingHandoff, to io: any LoginEngineIO, budget: LoginBudget) -> Bool {
+        guard !budget.expired, !Task.isCancelled else { return false }
+        guard let encoded = try? pending.intent.encode() else { return false }
+        return io.commitHandoffAndAllow(intentData: encoded, oldSecret: pending.oldSecret, deadline: budget.deadline)
+    }
+
+    private func evaluateLogin(username: String, realm: String, secret: SecureBuffer,
+                               snapshot: ConfigSnapshot, budget: LoginBudget, remaining: TimeInterval,
+                               prompt: any LoginOldPasswordPrompting) async -> LoginEvaluation {
+        let principal = username + "@" + realm
+        do {
+            let client = try kerberos(principal, snapshot.config, remaining)
+            let authCopy = try secret.withUnsafeBytes(SecureBuffer.init(copying:))
+            defer { authCopy.wipe() }
+            try await client.acquireTGT(principal: principal, password: authCopy)
+        } catch KerberosError.incorrectPassword, KerberosError.passwordExpired {
+            return .init(result: .deny, event: AuditEvent(kind: .authentication, outcome: .blocked,
+                                                          errorCode: .authenticationFailed), handoff: nil)
+        } catch KerberosError.timedOut {
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .timedOut), handoff: nil)
+        } catch KerberosError.kdcUnreachable {
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .networkUnavailable), handoff: nil)
+        } catch {
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .internalFailure), handoff: nil)
+        }
+
+        guard !budget.expired else {
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .timedOut), handoff: nil)
+        }
+        let drift: PasswordDrift
+        do {
+            let driftCopy = try secret.withUnsafeBytes(SecureBuffer.init(copying:))
+            drift = driftDetector.detect(username: username, newPassword: driftCopy)
+        } catch {
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .internalFailure), handoff: nil)
+        }
+        guard !budget.expired else {
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .timedOut), handoff: nil)
+        }
+
+        switch drift {
+        case .inSync:
+            return .init(result: .allow, event: AuditEvent(kind: .authentication, outcome: .success), handoff: nil)
+        case .indeterminate:
+            return .init(result: .allow, event: AuditEvent(kind: .offlineFallback, outcome: .degraded,
+                                                           errorCode: .localAccountFailed), handoff: nil)
+        case .localAccountMissing:
+            return await evaluateJIT(username: username, snapshot: snapshot, budget: budget)
+        case .drifted:
+            return await evaluateDrift(username: username, budget: budget, prompt: prompt)
+        }
+    }
+
+    private func evaluateJIT(username: String, snapshot: ConfigSnapshot, budget: LoginBudget) async -> LoginEvaluation {
+        do {
+            let ldap = try directory(snapshot.config)
+            let attributes = try await ldap.fetchPasswordAttributes(for: username)
+            guard !budget.expired else {
+                return .init(result: .allow, event: AuditEvent(kind: .jitProvision, outcome: .degraded,
+                                                               errorCode: .timedOut), handoff: nil)
+            }
+            switch PasswordPolicyEvaluator.evaluate(attributes, now: Date()) {
+            case .neverExpires, .valid: break
+            case .unknown:
+                return .init(result: .allow, event: AuditEvent(kind: .jitProvision, outcome: .degraded,
+                                                               errorCode: .directoryUnavailable), handoff: nil)
+            case .disabled, .locked, .expired:
+                return .init(result: .deny, event: AuditEvent(kind: .jitProvision, outcome: .blocked,
+                                                              errorCode: .policyRejected), handoff: nil)
+            }
+            let mapper = snapshot.config.makeJITPrivilegeMapper()
+            let identity = JITIdentity(username: username, displayName: username, memberOf: attributes.memberOf)
+            let plan = JITProvisionPlanner.plan(identity: identity, snapshot: try localSnapshot(), policy: mapper)
+            guard case let .create(account) = plan, Self.permitsRole(account.role, snapshot: snapshot) else {
+                return .init(result: .allow, event: AuditEvent(kind: .jitProvision, outcome: .degraded,
+                                                               errorCode: .policyRejected), handoff: nil)
+            }
+            // 不经 Hint 传递 memberOf；特权 apply 会亲自向受管 AD 重新核验认证与组成员。
+            let intent = LoginStageIntent(action: .jitProvision, username: username, deadline: budget.deadline)
+            return .init(result: .allow, event: AuditEvent(kind: .authentication, outcome: .success),
+                         handoff: PendingHandoff(intent: intent, oldSecret: nil))
+        } catch LDAPClientError.timedOut {
+            return .init(result: .allow, event: AuditEvent(kind: .jitProvision, outcome: .degraded,
+                                                           errorCode: .timedOut), handoff: nil)
+        } catch is LDAPClientError {
+            return .init(result: .allow, event: AuditEvent(kind: .jitProvision, outcome: .degraded,
+                                                           errorCode: .directoryUnavailable), handoff: nil)
+        } catch {
+            return .init(result: .allow, event: AuditEvent(kind: .jitProvision, outcome: .degraded,
+                                                           errorCode: .internalFailure), handoff: nil)
+        }
+    }
+
+    private func evaluateDrift(username: String, budget: LoginBudget,
+                               prompt: any LoginOldPasswordPrompting) async -> LoginEvaluation {
+        let canArchive = resetPolicy == .allowArchiveAndRebuild
+        let choice = await prompt.prompt(username: username, allowArchive: canArchive, deadline: budget.deadline)
+        guard !budget.expired else {
+            if case let .confirmed(oldBuffer) = choice { oldBuffer.wipe() }
+            return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
+                                                           errorCode: .timedOut), handoff: nil)
+        }
+        switch choice {
+        case .cancelled:
+            return .init(result: .userCanceled, event: AuditEvent(kind: .passwordSync, outcome: .blocked), handoff: nil)
+        case .failed:
+            return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
+                                                           errorCode: .internalFailure), handoff: nil)
+        case .archiveAndRebuild:
+            guard canArchive else {
+                return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
+                                                               errorCode: .policyRejected), handoff: nil)
+            }
+            let intent = LoginStageIntent(action: .syncArchive, username: username, deadline: budget.deadline)
+            return .init(result: .allow, event: AuditEvent(kind: .authentication, outcome: .success),
+                         handoff: PendingHandoff(intent: intent, oldSecret: nil))
+        case let .confirmed(oldBuffer):
+            guard oldBuffer.validSyncInput else {
+                oldBuffer.wipe()
+                return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
+                                                               errorCode: .syncFailed), handoff: nil)
+            }
+            let intent = LoginStageIntent(action: .syncReencrypt, username: username, deadline: budget.deadline)
+            return .init(result: .allow, event: AuditEvent(kind: .authentication, outcome: .success),
+                         handoff: PendingHandoff(intent: intent, oldSecret: oldBuffer))
+        }
+    }
+
+    private func executeApply(intent: LoginStageIntent, realm: String, snapshot: ConfigSnapshot,
+                              newSecret: SecureBuffer, oldSecret: SecureBuffer?,
+                              window: LoginWriteWindow, buffers: LoginSessionBuffers,
+                              remaining: TimeInterval) async -> AuditEvent {
+        let kind: AuditEventKind = intent.action == .jitProvision ? .jitProvision : .passwordSync
+        // 特权阶段绝不轻信非特权 SecurityAgent 传入的认证断言，必须在 root 进程内亲自向受管 AD 复验 Kerberos。
+        do {
+            try window.check()
+            let principal = intent.username + "@" + realm
+            let authBudget = try window.remaining()
+            let client = try kerberos(principal, snapshot.config, min(remaining, authBudget))
+            let verifyCopy = try buffers.copy(newSecret)
+            defer { buffers.release(verifyCopy) }
+            try await client.acquireTGT(principal: principal, password: verifyCopy)
+        } catch KerberosError.timedOut, is CancellationError {
+            return AuditEvent(kind: kind, outcome: .degraded, errorCode: .timedOut)
+        } catch KerberosError.kdcUnreachable {
+            return AuditEvent(kind: kind, outcome: .degraded, errorCode: .networkUnavailable)
+        } catch {
+            return AuditEvent(kind: kind, outcome: .blocked, errorCode: .authenticationFailed)
+        }
+
+        switch intent.action {
+        case .jitProvision:
+            return await applyJIT(username: intent.username, snapshot: snapshot,
+                                  newSecret: newSecret, window: window, buffers: buffers)
+        case .syncReencrypt:
+            return await applySync(username: intent.username, archive: false,
+                                   newSecret: newSecret, oldSecret: oldSecret, window: window, buffers: buffers)
+        case .syncArchive:
+            guard resetPolicy == .allowArchiveAndRebuild else {
+                return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .policyRejected)
+            }
+            return await applySync(username: intent.username, archive: true,
+                                   newSecret: newSecret, oldSecret: nil, window: window, buffers: buffers)
+        }
+    }
+
+    private func applyJIT(username: String, snapshot: ConfigSnapshot, newSecret: SecureBuffer,
+                          window: LoginWriteWindow, buffers: LoginSessionBuffers) async -> AuditEvent {
+        do {
+            try window.check()
+            // 由特权进程亲自经 LDAPS 拉取权威密码状态与直接组成员，绝不采信非特权 Hint。
+            let ldap = try directory(snapshot.config)
+            let attributes = try await ldap.fetchPasswordAttributes(for: username)
+            try window.check()
+            switch PasswordPolicyEvaluator.evaluate(attributes, now: Date()) {
+            case .neverExpires, .valid: break
+            case .unknown:
+                return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .directoryUnavailable)
+            case .disabled, .locked, .expired:
+                return AuditEvent(kind: .jitProvision, outcome: .blocked, errorCode: .policyRejected)
+            }
+            let mapper = snapshot.config.makeJITPrivilegeMapper()
+            let identity = JITIdentity(username: username, displayName: username, memberOf: attributes.memberOf)
+            let plan = JITProvisionPlanner.plan(identity: identity, snapshot: try localSnapshot(), policy: mapper)
+            guard case let .create(account) = plan, Self.permitsRole(account.role, snapshot: snapshot) else {
+                return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .policyRejected)
+            }
+            try window.check()
+            let token = authorizeJIT(account)
+            let copy = try buffers.copy(newSecret)
+            defer { buffers.release(copy) }
+            let result = try await jitBackend.provision(account, password: copy, token: token, window: window)
+            switch result {
+            case .created:
+                return AuditEvent(kind: .jitProvision, outcome: .success)
+            case .timedOut:
+                return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .timedOut)
+            default:
+                return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .localAccountFailed)
+            }
+        } catch LDAPClientError.timedOut, KerberosError.timedOut, is CancellationError {
+            return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .timedOut)
+        } catch is LDAPClientError {
+            return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .directoryUnavailable)
+        } catch {
+            return AuditEvent(kind: .jitProvision, outcome: .degraded, errorCode: .localAccountFailed)
+        }
+    }
+
+    private func applySync(username: String, archive: Bool, newSecret: SecureBuffer, oldSecret: SecureBuffer?,
+                           window: LoginWriteWindow, buffers: LoginSessionBuffers) async -> AuditEvent {
+        do {
+            try window.check()
+            let nextCopy = try buffers.copy(newSecret)
+            defer { buffers.release(nextCopy) }
+            let oldCopy = try oldSecret.map(buffers.copy)
+            defer { if let oldCopy { buffers.release(oldCopy) } }
+
+            let coordinator = makeSyncBackend(window).coordinator(window: window)
+            let outcome = await coordinator.synchronize(username: username, newPassword: nextCopy,
+                                                        oldPassword: oldCopy, forgottenKeychainPassword: archive)
+            if outcome.odStatus == .inSync {
+                return AuditEvent(kind: .authentication, outcome: .success)
+            }
+            let vaultOK = [.disabled, .membershipVerified, .refreshedAndVerified].contains(outcome.fileVaultStatus)
+            if outcome.odStatus == .updated && outcome.keychainStatus == (archive ? .archivedAndRebuilt : .reencrypted) && vaultOK {
+                return AuditEvent(kind: .passwordSync, outcome: .success)
+            }
+            return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed)
+        } catch KerberosError.timedOut, is CancellationError {
+            return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .timedOut)
+        } catch {
+            return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed)
+        }
+    }
+
+    /// 双保险约束：默认仅允许标准用户；管理员提权必须同时满足强制开关 allowJITAdminElevation == true。
+    static func permitsRole(_ role: JITRole, snapshot: ConfigSnapshot) -> Bool {
+        switch role {
+        case .standard:
+            return true
+        case .admin:
+            return snapshot.issues.isEmpty
+                && snapshot.forcedKeys.contains(.allowJITAdminElevation)
+                && snapshot.config.allowJITAdminElevation
+        }
+    }
+
+    private static func auditCode(for reason: LocalFallbackReason) -> AuditErrorCode {
+        switch reason {
+        case .timedOut: .timedOut
+        case .notConfigured, .invalidConfiguration: .invalidConfiguration
+        case .offline, .dnsUnavailable, .kdcUnreachable: .networkUnavailable
+        case .bootStateUnknown, .invalidIdentity: .internalFailure
+        }
+    }
+}
+
+/// 供 root authorizationhost 使用的本地 OpenDirectory 更新器：单次查询锁定同一 ODRecordRef 与非空原始 GUID，
+/// 在 ODRecordChangePassword 真实提交点前再次复核写入窗口，杜绝二次查询漂移与超时写入。
+private struct RootWindowedLocalUpdater: LoginLocalUpdater {
+    func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer,
+                window: LoginWriteWindow) async throws(LocalUpdateError) -> UUID? {
+        defer { oldPassword?.wipe(); newPassword.wipe() }
+        guard let oldPassword else { throw .oldPasswordRequired }
+        guard (try? window.check()) != nil else { throw .timedOut }
+        guard geteuid() == 0 else { throw .rejected }
+        let account: SyncAccount
+        do {
+            guard let found = try SyncAccount.lookup(username), found.guid != nil else { throw LocalUpdateError.rejected }
+            account = found
+        } catch let error as LocalUpdateError {
+            throw error
+        } catch {
+            throw .rejected
+        }
+        guard (try? window.check()) != nil else { throw .timedOut }
+        do {
+            try oldPassword.withConsumedPassword { oldValue in
+                try newPassword.withConsumedPassword { newValue in
+                    guard (try? window.check()) != nil else { throw LocalUpdateError.timedOut }
+                    var failure: Unmanaged<CFError>?
+                    let ok = ODRecordChangePassword(account.record, oldValue, newValue, &failure)
+                    if let failure { failure.release() }
+                    guard ok else { throw LocalUpdateError.rejected }
+                }
+            }
+            return account.guid
+        } catch let error as LocalUpdateError {
+            throw error
+        } catch {
+            throw .rejected
+        }
+    }
+}

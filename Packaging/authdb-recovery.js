@@ -1,7 +1,7 @@
 // 仅处理文件，无权访问 Authorization DB。由 emergency-recovery.sh 调用。
 ObjC.import('Foundation');
 
-const policyMechanism = 'KeyBridgeAuth:login';
+const knownMechanisms = new Set(['KeyBridgeAuth:login', 'KeyBridgeAuth:apply,privileged']);
 
 function readRule(path) {
     const data = $.NSData.dataWithContentsOfFile(path);
@@ -19,10 +19,15 @@ function readRule(path) {
 }
 
 function validateNative(chain) {
-    for (const anchor of ['loginwindow:login', 'builtin:authenticate']) {
-        if (chain.filter(item => item === anchor || item === anchor + ',privileged').length !== 1) {
+    function position(anchor) {
+        const matches = chain.filter(item => item.split(',', 1)[0].trim() === anchor);
+        if (matches.length !== 1 || (matches[0] !== anchor && matches[0] !== anchor + ',privileged')) {
             throw Error('missing or ambiguous native login anchor');
         }
+        return chain.indexOf(matches[0]);
+    }
+    if (position('loginwindow:login') >= position('builtin:authenticate')) {
+        throw Error('reversed native login anchors');
     }
     // 不猜测如何处理插件其他机制或变体；此时不能隔离仍被引用的 bundle。
     if (chain.some(item => /^keybridgeauth$/i.test(item.split(/[:,]/, 1)[0].trim()))) {
@@ -45,7 +50,7 @@ function equivalent(lhs, rhs, ignoreTimes) {
 }
 
 function withoutPlugin(current) {
-    const native = current.chain.filter(item => item !== policyMechanism);
+    const native = current.chain.filter(item => !knownMechanisms.has(item));
     validateNative(native);
     const rule = current.rule.mutableCopy;
     rule.setObjectForKey($(native), 'mechanisms');

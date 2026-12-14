@@ -34,6 +34,24 @@ public final class JITWriteAuthorization: Sendable {
         #endif
     }
 
+    /// 供运行在 Apple 签名 authorizationhost（root）中的已验签 KeyBridgeAuth.bundle 申请一次性建号令牌。
+    public static func acquireForAuthPlugin(for plan: JITAccountPlan) -> JITWriteAuthorization? {
+        #if DEBUG
+        return nil
+        #else
+        var code: SecCode?
+        var requirement: SecRequirement?
+        let flags = SecCSFlags()
+        let hostRule = "anchor apple and identifier \"com.apple.authorizationhost\""
+        guard geteuid() == 0,
+              SecCodeCopySelf(flags, &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(hostRule as CFString, flags, &requirement) == errSecSuccess, let requirement,
+              SecCodeCheckValidity(code, flags, requirement) == errSecSuccess,
+              (try? SystemPluginSignatureVerifier().verify()) != nil else { return nil }
+        return JITWriteAuthorization(plan: plan, simulation: false)
+        #endif
+    }
+
     // 仅供模块内的协议替身；真实后端不接受模拟令牌，即便测试进程以 root 运行。
     static func simulated(for plan: JITAccountPlan) -> JITWriteAuthorization {
         JITWriteAuthorization(plan: plan, simulation: true)

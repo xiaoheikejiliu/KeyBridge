@@ -4,8 +4,12 @@ import XCTest
 @MainActor
 final class LoginMechanismTests: XCTestCase {
     func testMechanismNameAndClientTrustBoundary() throws {
-        XCTAssertEqual(LoginMechanism.identifier, "login")
-        XCTAssertEqual(LoginMechanism.name, AuthDBPolicy.standard.mechanism)
+        XCTAssertEqual(LoginMechanism(rawValue: "login"), .login)
+        XCTAssertEqual(LoginMechanism(rawValue: "apply"), .apply)
+        for other in ["", "apply,privileged", "login,privileged", "Apply"] {
+            XCTAssertNil(LoginMechanism(rawValue: other))
+        }
+        XCTAssertEqual([LoginMechanism.login.policyName, LoginMechanism.apply.policyName], AuthDBPolicy.standard.mechanisms)
         let requirement = try XPCCodeSigningRequirement.clients
         XCTAssertTrue(requirement.contains("HX9QCZ9RCK"))
         XCTAssertFalse(requirement.contains("com.apple.SecurityAgent"))

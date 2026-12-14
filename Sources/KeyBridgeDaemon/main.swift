@@ -5,8 +5,8 @@ private final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     private let endpoint: DaemonEndpoint
     private let requirement: String
 
-    init(version: String) throws {
-        endpoint = try DaemonEndpoint(version: version)
+    init(version: String, aggregator: MDMHealthAggregator) throws {
+        endpoint = try DaemonEndpoint(version: version, aggregator: aggregator)
         // 验签对象是发起连接的可执行文件。即使插件宿主是 root/特权进程，也不信任
         // com.apple.SecurityAgent；独立 Helper 也须单独审查标识符并强验 TeamID HX9QCZ9RCK。
         requirement = try XPCCodeSigningRequirement.clients
@@ -22,20 +22,12 @@ private final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     }
 }
 
-/// 只读巡检。未授予修复权限时，发现漂移只上报，不改动系统认证链。
-private func startHealthMonitoring(version: String) -> Task<Void, Never> {
+/// 共用巡检器，不因配置切换而并行启动第二个写者。
+private func startHealthMonitoring(aggregator: MDMHealthAggregator, gate: AuthDBRepairGate) -> Task<Void, Never> {
     Task.detached(priority: .utility) {
-        let reporter = MDMHealthReporter()
-        let watchdog = AuthDBWatchdog(authorization: nil)
+        let watchdog = AuthDBWatchdog(managedGate: gate)
         await watchdog.run { event in
             guard event.status != .cancelled else { return }
-            let previous = try? MDMExtensionAttribute.read(from: reporter.destination)
-            let status: MDMHealthSnapshot.AuthDBStatus
-            switch event.status {
-            case .healthy, .healed: status = .healthy
-            case .readFailed: status = .unknown
-            default: status = .drifted
-            }
             let failure: AuditErrorCode? = switch event.status {
             case .healthy, .healed: nil
             case .writeFailed, .backupFailed: .selfHealFailed
@@ -48,16 +40,7 @@ private func startHealthMonitoring(version: String) -> Task<Void, Never> {
                     timestamp: event.timestamp))
             }
             do {
-                let snapshot = try MDMHealthSnapshot(
-                    clientVersion: version, updatedAt: event.timestamp,
-                    kerberosStatus: previous?.kerberosStatus ?? .unknown,
-                    passwordDaysRemaining: previous?.passwordDaysRemaining,
-                    lastSyncAt: previous?.lastSyncAt, lastSyncOutcome: previous?.lastSyncOutcome,
-                    authDBStatus: status,
-                    lastSelfHealAt: event.status == .healed ? event.timestamp : previous?.lastSelfHealAt,
-                    networkMode: previous?.networkMode ?? .unknown,
-                    recentErrorCodes: [failure].compactMap { $0 } + (previous?.recentErrorCodes ?? []))
-                try reporter.write(snapshot)
+                try aggregator.update(authDB: event)
             } catch {
                 // 缺少受信安装目录或写入失败不应影响 XPC，也不输出文件路径或错误原文。
                 KeyBridgeLog.record(.failed, category: .observability)
@@ -81,13 +64,17 @@ do {
     }
     guard geteuid() == 0 else { fail("KeyBridgeDaemon 必须以 root 身份运行") }
     guard CommandLine.arguments.count == 1 else { fail("用法: KeyBridgeDaemon [--self-test]") }
-    let delegate = try DaemonListenerDelegate(version: version)
+    let aggregator = MDMHealthAggregator(clientVersion: version)
+    let delegate = try DaemonListenerDelegate(version: version, aggregator: aggregator)
     let listener = NSXPCListener(machServiceName: KeyBridgeIdentifiers.machService)
     listener.delegate = delegate
     listener.activate()
     KeyBridgeLog.record(.started, category: .xpc)
-    let monitoring = startHealthMonitoring(version: version)
-    withExtendedLifetime((listener, delegate, monitoring)) { dispatchMain() }
+    let store = ConfigStore(managedOnly: true)
+    let gate = AuthDBRepairGate()
+    store.start { gate.update($0) }
+    let monitoring = startHealthMonitoring(aggregator: aggregator, gate: gate)
+    withExtendedLifetime((listener, delegate, store, monitoring)) { dispatchMain() }
 } catch {
     fail("KeyBridgeDaemon 初始化失败")
 }
