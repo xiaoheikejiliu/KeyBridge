@@ -16,6 +16,8 @@
       <key>Forced</key><array><dict><key>mcx_preference_settings</key><dict>
         <key>adDomain</key><string>ad.example.test</string>
         <key>kerberosRealm</key><string>AD.EXAMPLE.TEST</string>
+        <!-- 空数组使用系统发现。非空时，须另行部署与 KerberosConfigRenderer 输出一致的 Realm 配置；
+             端点支持 host、host:port、[IPv6]:port。校验比较集合，不要求顺序一致。 -->
         <key>kdcOverrides</key><array/>
         <key>ldapsHost</key><string>dc1.ad.example.test</string>
         <key>ldapsPort</key><integer>636</integer>

@@ -42,8 +42,12 @@ public struct SRVResolver: Sendable {
     public init(query: any SRVQuerying = DNSServiceSRVQuery()) { self.query = query }
 
     public func resolve(_ service: KerberosService, config: KeyBridgeConfig) async throws -> [SRVRecord] {
+        guard !config.invalidKDCOverrides else { throw KerberosError.invalidKDCOverrides }
         if service == .kdc, !config.kdcOverrides.isEmpty {
-            return config.kdcOverrides.map { .init(priority: 0, weight: 0, port: 88, target: $0) }
+            return try config.kdcOverrides.map {
+                guard let endpoint = KDCEndpoint($0) else { throw KerberosError.invalidKDCOverrides }
+                return .init(priority: 0, weight: 0, port: endpoint.port, target: endpoint.host)
+            }
         }
         guard let realm = config.kerberosRealm else { throw KerberosError.notConfigured }
         let name = "\(service.rawValue)._tcp.\(realm.lowercased())."

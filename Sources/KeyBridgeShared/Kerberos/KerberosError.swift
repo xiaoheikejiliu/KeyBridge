@@ -2,7 +2,10 @@ import Darwin
 import Foundation
 
 public enum KerberosError: Error, Equatable, Sendable {
-    case invalidPrincipal, invalidPassword, invalidThreshold, notConfigured, unsupportedKDCOverride
+    case invalidPrincipal, invalidPassword, invalidThreshold, notConfigured, invalidKDCOverrides
+    case kdcRouteMismatch(expected: [String], actual: [String])
+    /// 配置不可读或存在不能安全解释的语法，实际路由未知（不同于空集合）。
+    case unverifiableKDCRoute(expected: [String])
     case incorrectPassword, passwordExpired, ticketExpired, noTicket, kdcUnreachable, malformedSRV
     /// 改密一旦交给 GSS，超时或任务取消都不代表远端没有执行。禁止据此自动重试。
     case timedOut
