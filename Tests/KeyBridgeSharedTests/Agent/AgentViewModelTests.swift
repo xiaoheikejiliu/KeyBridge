@@ -6,9 +6,10 @@ private final class Policy: PreferencesReading {
     var days = [3, 1]
     var manual = true
     var host = "dc.example.test"
+    var timeout = 5.0
     func read() -> PreferenceValues {
         PreferenceValues(values: ["adDomain": "example.test", "passwordExpiryWarningDays": days,
-                                  "allowManualSync": manual, "ldapsHost": host])
+                                  "allowManualSync": manual, "ldapsHost": host, "networkTimeout": timeout])
     }
 }
 
@@ -81,6 +82,17 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
         if delayWrite { try await withCheckedThrowingContinuation { delayedReply = $0 } }
     }
     func changePassword(old: SecureBuffer, new: SecureBuffer) async throws { writes.append("keychain") }
+}
+
+private struct BudgetDirectory: LDAPClient {
+    let timeout: TimeInterval
+    let queries: OSAllocatedUnfairLock<[TimeInterval]>
+    let session: Session
+
+    func fetchPasswordAttributes(for username: String) async throws -> ADPasswordAttributes {
+        queries.withLock { $0.append(timeout) }
+        return try await session.fetchPasswordAttributes(for: username)
+    }
 }
 
 @MainActor
@@ -212,6 +224,27 @@ final class AgentViewModelTests: XCTestCase {
         let accounts = await session.accounts
         XCTAssertEqual(accounts, Array(repeating: "hidden-user", count: 3))
         XCTAssertEqual(vm.state.lastResult, .authenticationFailed)
+    }
+
+    func testTimeoutAppliesToNextQueryWithoutResettingReminderHistory() async throws {
+        let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+        policy.days = [7, 3]
+        let queries = OSAllocatedUnfairLock(initialState: [TimeInterval]())
+        let store = ConfigStore(source: policy, managedOnly: false)
+        let vm = AgentViewModel(store: store, notifications: session, username: "fixture", clock: clock,
+            kerberos: { _, _ in session }, directory: {
+                BudgetDirectory(timeout: $0.networkTimeout, queries: queries, session: session)
+            }, daemon: { _ in session }, keychain: session)
+        defer { vm.stop() }
+        try await eventually { await session.reminders == [.threshold(days: 7)] }
+        policy.timeout = 1.5
+        store.reload()
+        XCTAssertEqual(vm.state.icon, .warning)
+        vm.refresh()
+        try await eventually { await session.accounts.count == 2 && vm.state.ticket != nil }
+        XCTAssertEqual(queries.withLock { $0 }, [5, 1.5])
+        let reminders = await session.reminders
+        XCTAssertEqual(reminders, [.threshold(days: 7)])
     }
 
     func testUnrelatedPolicyKeepsMonitorAndHistoryButNewEndpointRebuilds() async throws {

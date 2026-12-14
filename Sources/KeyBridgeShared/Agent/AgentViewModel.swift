@@ -22,6 +22,19 @@ public final class AgentViewModel: ObservableObject {
     private var expiryTask: Task<Void, Never>?
     private var expiryClock: ExpiryRefreshClock?
     private var expiryScope: ExpiryScope?
+    private var expiryDirectory: ExpiryDirectory?
+
+    /// 更换下一次查询的网络预算，不打断在途查询或重置监视器的提醒历史。
+    @MainActor
+    private final class ExpiryDirectory: LDAPClient {
+        var client: (any LDAPClient)?
+        var timeout: TimeInterval?
+
+        func fetchPasswordAttributes(for username: String) async throws -> ADPasswordAttributes {
+            guard let client else { throw LDAPClientError.notConfigured }
+            return try await client.fetchPasswordAttributes(for: username)
+        }
+    }
 
     private struct ExpiryScope: Equatable {
         let username: String
@@ -142,20 +155,22 @@ public final class AgentViewModel: ObservableObject {
     private func monitorExpiry(_ config: KeyBridgeConfig, refresh: Bool) {
         let scope = ExpiryScope(username: username, domain: config.adDomain, realm: config.kerberosRealm,
                                 host: config.ldapsHost, port: config.ldapsPort, thresholds: config.passwordExpiryWarningDays)
-        if scope == expiryScope, let expiryClock {
+        if scope == expiryScope, let expiryClock, let expiryDirectory {
+            configure(expiryDirectory, config: config)
             if refresh { expiryClock.refresh() }
             return
         }
         expiryTask?.cancel()
         expiryTask = nil
         expiryClock = nil
+        expiryDirectory = nil
         expiryScope = scope
         state.passwordStatus = .unknown
         guard scope.realm != nil else { return }
-        guard let ldap = try? directory(config) else {
-            state.configurationWarning = true
-            return
-        }
+        let ldap = ExpiryDirectory()
+        configure(ldap, config: config)
+        guard ldap.client != nil else { return }
+        expiryDirectory = ldap
         let wake = ExpiryRefreshClock(clock)
         expiryClock = wake
         let expiry = PasswordExpiryMonitor(username: username, config: config, client: ldap, clock: wake)
@@ -166,6 +181,13 @@ public final class AgentViewModel: ObservableObject {
                 if let reminder = update.reminder { await notifications.dispatch(reminder) }
             }
         }
+    }
+
+    private func configure(_ ldap: ExpiryDirectory, config: KeyBridgeConfig) {
+        guard ldap.timeout != config.networkTimeout || ldap.client == nil else { return }
+        ldap.client = try? directory(config)
+        ldap.timeout = config.networkTimeout
+        if ldap.client == nil { state.configurationWarning = true }
     }
 
     /// 窗口提交时移交缓冲区所有权。重新读取策略，不把已输入的凭据发往变更后的域。
