@@ -1,8 +1,26 @@
 import Darwin
 import Foundation
 
-/// Daemon 仅在管理策略明确允许自愈时传入；nil 为只读（包括管理员应急模式）。
-public enum AuthDBWriteAuthorization: Sendable { case repairConsoleRule }
+/// 仅 root Daemon 在 MDM 明确强制开启时可取得；不接受调用方提供的策略值。
+public struct AuthDBWriteAuthorization: Sendable {
+    private init() {}
+
+    public static func fromManagedPolicy() -> Self? {
+        guard geteuid() == 0 else { return nil }
+        let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
+        let key = "authDBRepairEnabled" as CFString
+        guard CFPreferencesAppSynchronize(domain),
+              permits(euid: geteuid(), forced: CFPreferencesAppValueIsForced(key, domain),
+                      value: CFPreferencesCopyAppValue(key, domain)) else { return nil }
+        return Self()
+    }
+
+    // 纯判定不签发令牌。拒绝本地偏好、字符串及可桥接为 Bool 的数字 1。
+    static func permits(euid: uid_t, forced: Bool, value: CFPropertyList?) -> Bool {
+        guard euid == 0, forced, let value, CFGetTypeID(value) == CFBooleanGetTypeID() else { return false }
+        return CFEqual(value, kCFBooleanTrue)
+    }
+}
 
 protocol AuthDBRunning: Sendable {
     func read() throws -> Data
@@ -16,12 +34,11 @@ struct AuthDBCommandRunner: AuthDBRunning {
     private enum Command { case read, write(Data) }
     let authorization: AuthDBWriteAuthorization?
 
-    static func requireWriteAccess(euid: uid_t, authorization: AuthDBWriteAuthorization?) throws {
-        guard euid == 0, authorization == .repairConsoleRule else { throw Failure.unauthorized }
-    }
-
     func requireWriteAccess() throws {
-        try Self.requireWriteAccess(euid: geteuid(), authorization: authorization)
+        // 已签发令牌不能延长被撤销的管理授权。
+        guard authorization != nil, geteuid() == 0, AuthDBWriteAuthorization.fromManagedPolicy() != nil else {
+            throw Failure.unauthorized
+        }
     }
 
     func read() throws -> Data { try run(.read) }

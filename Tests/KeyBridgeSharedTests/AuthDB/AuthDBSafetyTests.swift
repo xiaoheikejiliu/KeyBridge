@@ -23,10 +23,16 @@ final class AuthDBSafetyTests: XCTestCase {
         XCTAssertThrowsError(try runner.write(rule)) {
             XCTAssertEqual($0 as? AuthDBCommandRunner.Failure, .unauthorized)
         }
-        // 有令牌的路径只测纯门禁，绝不交给真实 runner。
-        XCTAssertThrowsError(try AuthDBCommandRunner.requireWriteAccess(euid: 0, authorization: nil))
-        XCTAssertThrowsError(try AuthDBCommandRunner.requireWriteAccess(euid: 501, authorization: .repairConsoleRule))
-        XCTAssertNoThrow(try AuthDBCommandRunner.requireWriteAccess(euid: 0, authorization: .repairConsoleRule))
+        if geteuid() != 0 { XCTAssertNil(AuthDBWriteAuthorization.fromManagedPolicy()) }
+    }
+
+    func testOnlyRootAndForcedBooleanTrueSatisfyWritePolicy() {
+        typealias Gate = AuthDBWriteAuthorization
+        XCTAssertFalse(Gate.permits(euid: 501, forced: true, value: kCFBooleanTrue))
+        XCTAssertFalse(Gate.permits(euid: 0, forced: false, value: kCFBooleanTrue))
+        let rejected: [CFPropertyList?] = [nil, kCFBooleanFalse, NSNumber(value: 1), "true" as CFString]
+        for value in rejected { XCTAssertFalse(Gate.permits(euid: 0, forced: true, value: value)) }
+        XCTAssertTrue(Gate.permits(euid: 0, forced: true, value: kCFBooleanTrue))
     }
 
     func testSystemRequirementAndUnsafeBundlePaths() throws {
