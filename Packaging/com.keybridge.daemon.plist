@@ -1,7 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-    <key>Label</key><string>com.keybridge.daemon</string>
-    <key>ProgramArguments</key><array><string>/Library/PrivilegedHelperTools/com.keybridge.daemon</string></array>
-    <key>MachServices</key><dict><key>com.keybridge.daemon.xpc</key><true/></dict>
-</dict></plist>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.keybridge.daemon</string>
+    <key>UserName</key>
+    <string>root</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/PrivilegedHelperTools/com.keybridge.daemon</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>com.keybridge.daemon.xpc</key>
+        <true/>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/com.keybridge.daemon.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/com.keybridge.daemon.error.log</string>
+</dict>
+</plist>
