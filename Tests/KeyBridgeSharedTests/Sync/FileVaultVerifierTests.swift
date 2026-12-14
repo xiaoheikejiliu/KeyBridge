@@ -66,6 +66,8 @@ final class FileVaultVerifierTests: XCTestCase {
             (Fixture(status: "FileVault is On.\nDecryption in progress."), .statusUnknown),
             (Fixture(token: "Secure token is ENABLED for user bob"), .tokenUnknown),
             (Fixture(token: Self.enabled + Self.disabled), .tokenUnknown),
+            (Fixture(token: "Error: " + Self.disabled), .tokenUnknown),
+            (Fixture(users: Self.row(UUID()) + "Error: output incomplete"), .cryptoUsersUnknown),
             (Fixture(users: Self.row(Self.id).replacingOccurrences(of: "1 found", with: "2 found")), .cryptoUsersUnknown),
             (Fixture(users: Self.row(Self.id).replacingOccurrences(of: "Local Open Directory User", with: "Recovery User")), .cryptoUsersUnknown)
         ] {

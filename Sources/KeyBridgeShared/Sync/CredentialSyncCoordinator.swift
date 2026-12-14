@@ -147,7 +147,7 @@ public actor CredentialSyncCoordinator {
     }
 }
 
-private extension SecureBuffer {
+extension SecureBuffer {
     var validSyncInput: Bool {
         withUnsafeBytes { bytes in
             !bytes.contains(0) && !transcode(bytes.makeIterator(), from: UTF8.self, to: UTF16.self,
@@ -155,7 +155,7 @@ private extension SecureBuffer {
         }
     }
 
-    func syncCopy() throws -> SecureBuffer {
+    fileprivate func syncCopy() throws -> SecureBuffer {
         try withUnsafeBytes { try SecureBuffer(copying: $0) }
     }
 }

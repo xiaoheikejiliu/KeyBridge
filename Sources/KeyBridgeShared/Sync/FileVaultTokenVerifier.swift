@@ -72,8 +72,9 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
         let plan: TokenRefreshPlan = token ? .cryptoUser : (member ? .secureToken : .secureTokenAndCryptoUser)
         if let refusal = gate().refusal() { return .refreshRequired(plan, refusal) }
         guard let refresher else { return .refreshRequired(plan, .privilegedServiceRequired) }
-        guard !Task.isCancelled, guid(username) == id,
-              refresher.refresh(username: username, guid: id, plan: plan) else { return .refreshRequired(plan, .failed) }
+        guard !Task.isCancelled, guid(username) == id else { return .identityUnknown }
+        if let refusal = gate().refusal() { return .refreshRequired(plan, refusal) }
+        guard refresher.refresh(username: username, guid: id, plan: plan) else { return .refreshRequired(plan, .failed) }
         guard guid(username) == id, tokenEnabled(username) == true, isCryptoUser(id) == true else {
             return .refreshRequired(plan, .postcheckFailed)
         }
@@ -84,6 +85,8 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
         guard let text = runner.read(.token(username)) else { return nil }
         let lines = text.split(whereSeparator: \.isNewline)
         guard lines.count == 1, let start = lines[0].range(of: "Secure token is ") else { return nil }
+        let prefix = lines[0][..<start.lowerBound].trimmingCharacters(in: .whitespaces)
+        guard prefix.isEmpty || (prefix.contains("sysadminctl[") && prefix.hasSuffix("]")) else { return nil }
         let suffix = lines[0][start.upperBound...].trimmingCharacters(in: .whitespaces)
         for state in ["ENABLED", "DISABLED"] {
             let expected = "\(state) for user \(username)"
@@ -96,9 +99,9 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
     private func isCryptoUser(_ id: UUID) -> Bool? {
         guard let text = runner.read(.cryptoUsers) else { return nil }
         let lines = text.split(whereSeparator: \.isNewline)
-        guard let header = lines.first, header.hasPrefix("Cryptographic user"),
+        guard let header = lines.first, header.hasPrefix("Cryptographic users for "),
               let count = header.split(separator: "(").last?.split(separator: " ").first.flatMap({ Int($0) }),
-              header.hasSuffix(" found)") else { return nil }
+              header.hasSuffix("(\(count) found)") else { return nil }
         var users: [UUID: String] = [:]
         var pending: UUID?
         for line in lines.dropFirst() {
@@ -111,6 +114,8 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
                 guard let uuid = pending else { return nil }
                 users[uuid] = String(row.dropFirst(6))
                 pending = nil
+            } else if !row.isEmpty && !row.hasPrefix("Volume Owner:") && !row.hasPrefix("Name:") {
+                return nil
             }
         }
         guard pending == nil, users.count == count else { return nil }

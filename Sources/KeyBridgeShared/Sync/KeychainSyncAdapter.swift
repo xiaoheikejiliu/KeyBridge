@@ -37,7 +37,7 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
 
     public func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { oldPassword.wipe(); newPassword.wipe() }
-        guard oldPassword !== newPassword else { throw .invalidInput }
+        guard oldPassword !== newPassword, oldPassword.validSyncInput, newPassword.validSyncInput else { throw .invalidInput }
         let path = try loginPath(username)
         // 此符号在 Security.framework 导出但部分 SDK 不声明；缺失时明确失败，不用命令行替代。
         typealias Change = @convention(c) (SecKeychain, UInt32, UnsafeRawPointer?, UInt32, UnsafeRawPointer?) -> OSStatus
@@ -59,16 +59,24 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
 
     public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { newPassword.wipe() }
+        guard newPassword.validSyncInput else { throw .invalidInput }
         let path = try loginPath(username)
-        let archive = path + ".archived-" + UUID().uuidString
-        // 同目录独占改名，不覆盖已有备份。若创建留下了文件，也绝不删除或覆盖它。
-        guard renamex_np(path, archive, UInt32(RENAME_EXCL)) == 0 else { throw .archiveFailed }
-        var keychain: SecKeychain?
-        let status = newPassword.withUnsafeBytes { bytes in
-            SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+        try Self.archive(path: path, moveExclusive: { renamex_np($0, $1, UInt32(RENAME_EXCL)) == 0 }) {
+            var keychain: SecKeychain?
+            let status = newPassword.withUnsafeBytes { bytes in
+                SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+            }
+            return status == errSecSuccess && keychain != nil && (try? loginPath(username)) == path
         }
-        guard status == errSecSuccess, keychain != nil else {
-            if renamex_np(archive, path, UInt32(RENAME_EXCL)) == 0 { throw .rebuildFailedOriginalRestored }
+    }
+
+    // 同目录独占改名，不覆盖已有备份。若创建留下了文件，也绝不删除或覆盖它。
+    static func archive(path: String, moveExclusive: (String, String) -> Bool,
+                        create: () -> Bool) throws(KeychainSyncError) {
+        let archive = path + ".archived-" + UUID().uuidString
+        guard moveExclusive(path, archive) else { throw .archiveFailed }
+        guard create() else {
+            if moveExclusive(archive, path) { throw .rebuildFailedOriginalRestored }
             throw .rebuildFailedArchiveRetained
         }
     }
