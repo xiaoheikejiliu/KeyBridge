@@ -1,9 +1,12 @@
 ^Sources/KeyBridgeAuthPlugin/
 ^Sources/KeyBridgeShared/AuthPlugin/
 ^Sources/KeyBridgeShared/AuthDB/
+^Sources/KeyBridgeShared/Sync/CredentialSyncCoordinator\.swift$
+^Sources/KeyBridgeShared/Sync/LocalPasswordUpdater\.swift$
 ^Sources/KeyBridgeDaemon/
 ^Tests/KeyBridgeSharedTests/AuthPlugin/
 ^Tests/KeyBridgeSharedTests/AuthDB/
+^Tests/KeyBridgeSharedTests/Sync/
 ^Packaging/authdb-recovery\.js$
 ^Packaging/emergency-recovery\.sh$
 ^Packaging/check\.py$
