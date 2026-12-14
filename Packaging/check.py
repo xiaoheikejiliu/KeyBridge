@@ -72,7 +72,7 @@ def check_plans(temp):
     identities = ('--sign-app', 'Developer ID Application: Example (HX9QCZ9RCK)',
                   '--sign-pkg', 'Developer ID Installer: Example (HX9QCZ9RCK)')
     signed = run(build, '--dry-run', *identities, '--output', output)
-    assert signed.count('codesign --force') == 4 and '--check-signature' in signed
+    assert signed.count('codesign --force') == 4 and signed.count('-R =identifier') == 4 and '--check-signature' in signed
     run(build, '--dry-run', '--unsigned', *identities, ok=False)
     run(build, '--dry-run', '--sign-app', ok=False)
     assert not output.exists()

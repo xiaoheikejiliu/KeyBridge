@@ -112,7 +112,7 @@ sign_code() {
     local path=$1 id=$2 requirement
     requirement="identifier \"$id\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\""
     run /usr/bin/codesign --force --options runtime --timestamp --identifier "$id" --sign "$sign_app" "$path"
-    run /usr/bin/codesign --verify --strict --deep -R "$requirement" "$path"
+    run /usr/bin/codesign --verify --strict --deep -R "=$requirement" "$path"
 }
 if [[ -n $sign_app ]]; then
     sign_code "$agent" com.keybridge.agent
