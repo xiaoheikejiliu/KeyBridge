@@ -16,18 +16,27 @@ final class SecureDirectory {
     }
     deinit { close(fd) }
 
+    static func validateMode(_ mode: mode_t, directory: Bool, privateMode: Bool, aclAbsent: Bool) throws {
+        let required: mode_t = directory ? 0o700 : 0o600
+        guard aclAbsent, mode & 0o022 == 0, mode & required == required,
+              mode & S_IFMT == (directory ? S_IFDIR : S_IFREG),
+              !privateMode || mode & 0o7777 == required else { throw MigrationFailure.storage }
+    }
+
     private static func validate(_ fd: Int32, directory: Bool, privateMode: Bool) throws {
         var s = stat()
-        guard fstat(fd, &s) == 0, s.st_uid == 0, s.st_gid == 0, s.st_mode & 0o022 == 0,
-              s.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG),
-              directory || s.st_nlink == 1,
-              !privateMode || s.st_mode & 0o7777 == (directory ? 0o700 : 0o600) else { throw MigrationFailure.storage }
-        if privateMode {
-            if let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
-                acl_free(UnsafeMutableRawPointer(acl))
-                throw MigrationFailure.storage
-            }
-            guard errno == ENOENT else { throw MigrationFailure.storage }
+        guard fstat(fd, &s) == 0, s.st_uid == 0, s.st_gid == 0,
+              directory || s.st_nlink == 1 else { throw MigrationFailure.storage }
+        // Reject both delegated rights and inconclusive ACL reads at every
+        // level, including the ancestors outside the private subtree.
+        let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
+        let absent = acl == nil && errno == ENOENT
+        if let acl { acl_free(UnsafeMutableRawPointer(acl)) }
+        try validateMode(s.st_mode, directory: directory, privateMode: privateMode, aclAbsent: absent)
+        // The system root may be sealed; only private directories receive writes.
+        if directory && privateMode {
+            var fs = statfs()
+            guard fstatfs(fd, &fs) == 0, fs.f_flags & UInt32(MNT_RDONLY) == 0 else { throw MigrationFailure.storage }
         }
     }
 
@@ -78,20 +87,40 @@ final class SecureDirectory {
         return bytes
     }
 
+    // Scope starts only after exclusive creation and ends at successful
+    // rename, not after the subsequent directory sync or read-back.
+    static func publishTemporary(_ publish: () throws -> Void, discard: () throws -> Void) throws {
+        do { try publish() }
+        catch {
+            try discard()
+            throw error
+        }
+    }
+
     func commit(_ name: String, data: Data) throws {
         guard let auth, data.count <= Self.limit else { throw MigrationFailure.authorization }
         try auth.check()
         let temp = UUID().uuidString + ".tmp"
         let file = openat(fd, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw MigrationFailure.storage }
-        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
-        try Self.validate(file, directory: false, privateMode: true)
-        try handle.write(contentsOf: data)
-        try handle.synchronize()
-        try handle.close()
-        try auth.check()
-        guard renameat(fd, temp, fd, name) == 0, fsync(fd) == 0, try read(name) == data else {
-            throw MigrationFailure.storage
+        try Self.publishTemporary {
+            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+            defer { try? handle.close() }
+            try Self.validate(file, directory: false, privateMode: true)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+            try handle.close()
+            try auth.check()
+            guard renameat(fd, temp, fd, name) == 0 else { throw MigrationFailure.storage }
+        } discard: {
+            // Cleanup of this already-authorized exclusive creation must also
+            // run when approval expired during the write.
+            while unlinkat(fd, temp, 0) != 0 {
+                if errno == ENOENT { break }
+                guard errno == EINTR else { throw MigrationFailure.storage }
+            }
+            guard fsync(fd) == 0 else { throw MigrationFailure.storage }
         }
+        guard fsync(fd) == 0, try read(name) == data else { throw MigrationFailure.storage }
     }
 }
