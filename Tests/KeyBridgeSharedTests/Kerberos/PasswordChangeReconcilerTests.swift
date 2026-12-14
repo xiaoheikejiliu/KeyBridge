@@ -2,7 +2,7 @@ import XCTest
 @testable import KeyBridgeShared
 
 private actor ProbeClient: KerberosClient {
-    enum Change { case ok, timeout, cancelled, rejected }
+    enum Change { case ok, timeout, cancelled, rejected, inFlight(XCTestExpectation) }
     enum Probe { case accepted, failed(KerberosError), lateSuccess }
     let change: Change
     var script: [Probe]
@@ -18,6 +18,10 @@ private actor ProbeClient: KerberosClient {
         case .timeout: throw KerberosError.timedOut
         case .cancelled: throw CancellationError()
         case .rejected: throw KerberosError.incorrectPassword
+        case let .inFlight(entered):
+            entered.fulfill()
+            try await Task.sleep(for: .seconds(5))
+            XCTFail("应由真实任务取消中断")
         }
     }
     func acquireTGT(principal: String, password: SecureBuffer) async throws {
@@ -57,6 +61,42 @@ final class PasswordChangeReconcilerTests: XCTestCase {
         try await verify(.ok, [], .confirmedNewPassword, [])
         try await verify(.timeout, [.accepted], .confirmedNewPassword, ["new"])
         try await verify(.cancelled, [.accepted], .confirmedNewPassword, ["new"])
+    }
+
+    @MainActor func testPreSubmissionTaskCancellationNeverCallsClient() async throws {
+        let client = ProbeClient(.ok, []), old = try buffer(1), new = try buffer(2)
+        let api = PasswordChangeReconciler(client: client, timeout: 1)
+        let task = Task { @MainActor in try await api.changeAndReconcile(principal: "u@EXAMPLE.TEST", old: old, new: new) }
+        task.cancel() // 同一 actor 还未让出执行权，任务尚未进入 API。
+        do { _ = try await task.value; XCTFail() } catch { XCTAssertTrue(error is CancellationError) }
+        let calls = await client.calls
+        XCTAssertEqual(calls, [])
+        for b in [old, new] { XCTAssertTrue(b.withUnsafeBytes { $0.allSatisfy { $0 == 0 } }) }
+    }
+
+    func testInFlightTaskCancellationStartsOnlyBoundedProbe() async throws {
+        let entered = expectation(description: "已进入改密客户端")
+        let client = ProbeClient(.inFlight(entered), [.lateSuccess]), old = try buffer(1), new = try buffer(2)
+        let api = PasswordChangeReconciler(client: client, timeout: 0.12)
+        let task = Task { try await api.changeAndReconcile(principal: "u@EXAMPLE.TEST", old: old, new: new) }
+        await fulfillment(of: [entered], timeout: 2)
+        task.cancel()
+        let result = try await task.value, calls = await client.calls
+        XCTAssertEqual(result, .indeterminate(.timedOut))
+        XCTAssertEqual(calls, ["change", "new"])
+        for b in await client.buffers + [old, new] { XCTAssertTrue(b.withUnsafeBytes { $0.allSatisfy { $0 == 0 } }) }
+    }
+
+    func testAliasedBuffersFailBeforeChangeOrProbe() async throws {
+        let client = ProbeClient(.ok, []), shared = try buffer(1)
+        do {
+            _ = try await PasswordChangeReconciler(client: client, timeout: 1)
+                .changeAndReconcile(principal: "u@EXAMPLE.TEST", old: shared, new: shared)
+            XCTFail()
+        } catch { XCTAssertEqual(error as? KerberosError, .invalidPassword) }
+        let calls = await client.calls
+        XCTAssertEqual(calls, [])
+        XCTAssertTrue(shared.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
     }
 
     func testOldProbeOnlyAfterDefinitiveNewRejection() async throws {

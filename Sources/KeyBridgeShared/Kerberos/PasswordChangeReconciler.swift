@@ -25,24 +25,26 @@ public struct PasswordChangeReconciler: Sendable {
         defer { old.wipe(); new.wipe() }
         guard old !== new else { throw KerberosError.invalidPassword }
         try Task.checkCancellation()
+        // 准备阶段不捕获超时/取消：尚未进入 client 的错误不能触发探测。
         do {
-            // KerberosClient 消费输入。仅为这一调用复制锁页数据，离开作用域即擦除。
             let previous = try old.withUnsafeBytes(SecureBuffer.init(copying:))
             defer { previous.wipe() }
             let next = try new.withUnsafeBytes(SecureBuffer.init(copying:))
             defer { next.wipe() }
-            try await client.changePassword(principal: principal, old: previous, new: next)
-            return .confirmedNewPassword
-        } catch KerberosError.timedOut {
-            return await reconcile(principal: principal, old: old, new: new)
-        } catch is CancellationError {
-            // 调用方取消不是远端回滚。只为这次有界对账创建独立的任务，不再提交改密。
-            return await Task.detached { await reconcile(principal: principal, old: old, new: new) }.value
+            try Task.checkCancellation()
+            // 协议可观察的提交边界是进入 changePassword，而非底层 C 函数是否已发包。
+            do {
+                try await client.changePassword(principal: principal, old: previous, new: next)
+                return .confirmedNewPassword
+            } catch KerberosError.timedOut { /* 已提交，结果未知 */ }
+              catch is CancellationError { /* 已提交，结果未知 */ }
         }
+        // 到这里改密副本已清零；即使父任务已取消，也只启动有界的只读对账。
+        return await Task.detached { await reconcile(principal: principal, old: old, new: new) }.value
     }
 
     /// 对已知结果不明的改密单独对账。传入的必须是仍可用的口令，而非已被改密调用消费的缓冲区。
-    /// 新口令只有被明确拒绝才试旧口令；连接失败不能作为否定的身份验证结果。
+    /// 新口令只有被明确拒绝才试旧口令；探测错误只返回固定 Reason，不透传底层错误文本或关联数据。
     public func reconcile(principal: String, old: SecureBuffer, new: SecureBuffer) async -> PasswordChangeResolution {
         defer { old.wipe(); new.wipe() }
         guard old !== new else { return .indeterminate(.invalidInput) }
