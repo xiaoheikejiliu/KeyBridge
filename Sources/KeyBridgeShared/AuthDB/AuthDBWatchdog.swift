@@ -16,7 +16,6 @@ public struct AuthDBHealthSnapshot: Codable, Equatable, Sendable {
 public actor AuthDBWatchdog {
     private let policy: AuthDBPolicy
     private let runner: any AuthDBRunning
-    private let verifier: any PluginSignatureVerifier
     private let store: AuthDBSnapshotStore
     private let clock: any RenewalClock
     private let interval: Duration
@@ -25,16 +24,14 @@ public actor AuthDBWatchdog {
     public init(policy: AuthDBPolicy = .standard, authorization: AuthDBWriteAuthorization? = nil,
                 clock: any RenewalClock = SystemRenewalClock(), interval: Duration = .seconds(60)) {
         self.init(policy: policy, runner: AuthDBCommandRunner(authorization: authorization),
-                  verifier: SystemPluginSignatureVerifier(),
                   directory: URL(fileURLWithPath: "/private/var/backups/KeyBridgeAuthDB", isDirectory: true),
                   clock: clock, interval: interval)
     }
 
-    init(policy: AuthDBPolicy = .standard, runner: any AuthDBRunning, verifier: any PluginSignatureVerifier,
+    init(policy: AuthDBPolicy = .standard, runner: any AuthDBRunning,
          directory: URL, clock: any RenewalClock = SystemRenewalClock(), interval: Duration = .seconds(60)) {
         self.policy = policy
         self.runner = runner
-        self.verifier = verifier
         store = AuthDBSnapshotStore(directory: directory)
         self.clock = clock
         self.interval = interval > .zero ? interval : .seconds(60)
@@ -82,7 +79,7 @@ public actor AuthDBWatchdog {
         } catch { return finish(.invalidRule) }
 
         // 链未变也要发现插件被替换的情况。签名失败不创建快照，更不能写规则。
-        do { try verifier.verify() } catch { return finish(.signatureBlocked) }
+        do { try runner.verifier.verify() } catch { return finish(.signatureBlocked) }
         if plan.isHealthy { return finish(.healthy) }
         do { try runner.requireWriteAccess() } catch { return finish(.writeDenied) }
         guard !Task.isCancelled else { return finish(.cancelled) }
@@ -93,11 +90,11 @@ public actor AuthDBWatchdog {
             guard target == plan.target, try AuthDBPlanner.planRepair(current: target, expected: policy).isHealthy else {
                 return finish(.writeFailed)
             }
-            // authorizationdb 没有 CAS；缩短竞争窗口，发现外部修改时保留备份、放弃本轮。
-            guard try AuthDBRuleParser.parse(runner.read()) == current else { return finish(.writeFailed) }
             try Task.checkCancellation()
-            try runner.write(target)
-            // 写操作一旦提交，即使此时取消也要回读整个规则，不能只看插件是否在位。
+            // 复验签名 → 末次全规则比对 → 提交。命令超时或异常退出不能证明写入未生效。
+            do { try runner.write(target, replacing: current) }
+            catch AuthDBCommandRunner.Failure.uncertainWrite { KeyBridgeLog.record(.failed, category: .authDB) }
+            // 不重试写入；即使此时取消也回读整个规则，以最终状态为准。
             guard try AuthDBRuleParser.parse(runner.read()) == target else { return finish(.writeFailed) }
             return finish(.healed)
         } catch AuthDBCommandRunner.Failure.signatureBlocked {

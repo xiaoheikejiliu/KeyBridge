@@ -23,16 +23,38 @@ public struct AuthDBWriteAuthorization: Sendable {
 }
 
 protocol AuthDBRunning: Sendable {
+    var verifier: any PluginSignatureVerifier { get }
     func read() throws -> Data
     func requireWriteAccess() throws
-    func write(_ rule: AuthDBRule) throws
+    func commit(_ request: AuthDBVerifiedWrite<Self>) throws
+}
+
+/// 只由下方写前检查构造，不提供接收任意 XML 的提交入口。
+struct AuthDBVerifiedWrite<Runner: AuthDBRunning> {
+    let target: AuthDBRule
+    fileprivate init(target: AuthDBRule) { self.target = target }
+}
+
+extension AuthDBRunning {
+    func write(_ target: AuthDBRule, replacing original: AuthDBRule) throws {
+        try requireWriteAccess()
+        do { try verifier.verify() } catch { throw AuthDBCommandRunner.Failure.signatureBlocked }
+        // authorizationdb 没有 CAS。签名复验等慢操作必须位于末次全规则比对之前。
+        guard try AuthDBRuleParser.parse(read()) == original else { throw AuthDBCommandRunner.Failure.conflict }
+        try Task.checkCancellation()
+        do { try commit(AuthDBVerifiedWrite(target: target)) }
+        catch AuthDBCommandRunner.Failure.unauthorized { throw AuthDBCommandRunner.Failure.unauthorized }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw AuthDBCommandRunner.Failure.uncertainWrite }
+    }
 }
 
 /// 不向模块外暴露原始写接口或可替换的执行器。
 struct AuthDBCommandRunner: AuthDBRunning {
-    enum Failure: Error { case unauthorized, signatureBlocked, commandFailed }
+    enum Failure: Error { case unauthorized, signatureBlocked, conflict, commandFailed, uncertainWrite }
     private enum Command { case read, write(Data) }
     let authorization: AuthDBWriteAuthorization?
+    var verifier: any PluginSignatureVerifier { SystemPluginSignatureVerifier() }
 
     func requireWriteAccess() throws {
         // 已签发令牌不能延长被撤销的管理授权。
@@ -43,8 +65,8 @@ struct AuthDBCommandRunner: AuthDBRunning {
 
     func read() throws -> Data { try run(.read) }
 
-    func write(_ rule: AuthDBRule) throws {
-        _ = try run(.write(rule.xml))
+    func commit(_ request: AuthDBVerifiedWrite<Self>) throws {
+        _ = try run(.write(request.target.xml))
     }
 
     private func run(_ command: Command) throws -> Data {
@@ -58,11 +80,8 @@ struct AuthDBCommandRunner: AuthDBRunning {
             process.arguments = ["authorizationdb", "read", "system.login.console"]
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = pipe
-        case .write(let xml):
-            try requireWriteAccess()
-            _ = try AuthDBRuleParser.parse(xml)
-            // 即使模块内部直接调用，也不能绕过签名检查。
-            do { try SystemPluginSignatureVerifier().verify() } catch { throw Failure.signatureBlocked }
+        case .write:
+            guard geteuid() == 0, authorization != nil else { throw Failure.unauthorized }
             try Task.checkCancellation()
             process.arguments = ["authorizationdb", "write", "system.login.console"]
             process.standardInput = pipe
@@ -72,7 +91,7 @@ struct AuthDBCommandRunner: AuthDBRunning {
             }
         }
 
-        try process.run()
+        do { try process.run() } catch { throw Failure.commandFailed }
         let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
         defer { timeout.cancel() }

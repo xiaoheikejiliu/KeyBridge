@@ -20,7 +20,7 @@ final class AuthDBSafetyTests: XCTestCase {
     func testRunnerRejectsMissingTokenAndNonRootBeforeLaunchingProcess() throws {
         let rule = try AuthDBRuleParser.parse(ConsoleFixture.xml())
         let runner = AuthDBCommandRunner(authorization: nil)
-        XCTAssertThrowsError(try runner.write(rule)) {
+        XCTAssertThrowsError(try runner.write(rule, replacing: rule)) {
             XCTAssertEqual($0 as? AuthDBCommandRunner.Failure, .unauthorized)
         }
         if geteuid() != 0 { XCTAssertNil(AuthDBWriteAuthorization.fromManagedPolicy()) }
