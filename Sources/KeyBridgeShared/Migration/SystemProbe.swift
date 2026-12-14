@@ -51,8 +51,10 @@ struct SystemProbe: MigrationProbe {
         let keys = [kODAttributeTypeRecordName, kODAttributeTypeUniqueID, kODAttributeTypeGUID,
                     Attribute.node.rawValue, Attribute.original.rawValue, Attribute.authority.rawValue]
         return try records(kODRecordTypeUsers, keys: keys).map { record in
+            let details = try record.recordDetails(forAttributes: keys)
             func values(_ key: String) throws -> [String] {
-                guard let result = try record.values(forAttribute: key) as? [String] else { throw MigrationFailure.read }
+                guard let value = details[key] else { return [] }
+                guard let result = value as? [String] else { throw MigrationFailure.read }
                 return result
             }
             let names = try values(keys[0])
