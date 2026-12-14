@@ -1,11 +1,12 @@
 import Foundation
+import Security
 
 public enum TokenRefreshPlan: Sendable, Equatable {
     case secureTokenAndCryptoUser, secureToken, cryptoUser
 }
 
 public enum RefreshDisposition: Sendable, Equatable {
-    case rootRequired, authorizationRequired, privilegedServiceRequired, failed, postcheckFailed
+    case rootRequired, authorizationRequired, untrustedProcess, privilegedServiceRequired, failed, postcheckFailed
 }
 
 public enum FileVaultStatus: Sendable, Equatable {
@@ -18,22 +19,55 @@ public protocol FileVaultTokenVerifier: Sendable {
     func verifyAndPlan(username: String) -> FileVaultStatus
 }
 
-/// 仅向已授权的特权实现交付目标和计划，不向子进程传递凭据。
+/// 目标和计划只从一次性授权中读取，不能另传参数替换，也不能复制授权重放。
 public protocol PrivilegedTokenRefresher: Sendable {
-    func refresh(username: String, guid: UUID, plan: TokenRefreshPlan) -> Bool
+    func refresh(authorization: consuming FileVaultWriteAuthorization) -> Bool
+}
+
+public struct FileVaultWriteAuthorization: ~Copyable, Sendable {
+    public let username: String
+    public let guid: UUID
+    public let plan: TokenRefreshPlan
+
+    private init(username: String, guid: UUID, plan: TokenRefreshPlan) {
+        self.username = username
+        self.guid = guid
+        self.plan = plan
+    }
+
+    fileprivate static func execute(username: String, guid: UUID, plan: TokenRefreshPlan,
+                                    gate: TokenWriteGate, refresher: any PrivilegedTokenRefresher) -> RefreshDisposition? {
+        if let refusal = gate.refusal() { return refusal }
+        let permit = Self(username: username, guid: guid, plan: plan)
+        return refresher.refresh(authorization: permit) ? nil : .failed
+    }
 }
 
 struct TokenWriteGate: Sendable {
     let uid: uid_t
     let authorized: Bool
+    let trustedDaemon: Bool
 
     static func current() -> Self {
-        Self(uid: geteuid(), authorized: ProcessInfo.processInfo.environment["KEYBRIDGE_ALLOW_SYSTEM_WRITE"] == "1")
+        let uid = geteuid()
+        let enabled = ProcessInfo.processInfo.environment["KEYBRIDGE_ALLOW_SYSTEM_WRITE"] == "1"
+        return Self(uid: uid, authorized: enabled, trustedDaemon: uid == 0 && enabled && signedDaemon())
+    }
+
+    private static func signedDaemon() -> Bool {
+        var code: SecCode?
+        var requirement: SecRequirement?
+        guard let rule = try? XPCCodeSigningRequirement.daemon,
+              SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
     }
 
     func refusal() -> RefreshDisposition? {
         guard uid == 0 else { return .rootRequired }
         guard authorized else { return .authorizationRequired }
+        guard trustedDaemon else { return .untrustedProcess }
         return nil
     }
 }
@@ -44,7 +78,7 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
     private let gate: @Sendable () -> TokenWriteGate
     private let refresher: (any PrivilegedTokenRefresher)?
 
-    /// 默认只读。特权服务还必须独立验证目标授权；环境开关仅为额外物理防呆。
+    /// 默认只读。仅签名守护进程在 root 且显式启用写操作时可取得授权。
     public init(refresher: (any PrivilegedTokenRefresher)? = nil) {
         self.init(runner: FileVaultCommandRunner(), guid: { try? SyncAccount.lookup($0)?.guid },
                   gate: TokenWriteGate.current, refresher: refresher)
@@ -70,11 +104,12 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
         guard let member = isCryptoUser(id) else { return .cryptoUsersUnknown }
         if token && member { return .membershipVerified }
         let plan: TokenRefreshPlan = token ? .cryptoUser : (member ? .secureToken : .secureTokenAndCryptoUser)
-        if let refusal = gate().refusal() { return .refreshRequired(plan, refusal) }
-        guard let refresher else { return .refreshRequired(plan, .privilegedServiceRequired) }
+        guard let refresher else { return .refreshRequired(plan, gate().refusal() ?? .privilegedServiceRequired) }
         guard !Task.isCancelled, guid(username) == id else { return .identityUnknown }
-        if let refusal = gate().refusal() { return .refreshRequired(plan, refusal) }
-        guard refresher.refresh(username: username, guid: id, plan: plan) else { return .refreshRequired(plan, .failed) }
+        if let refusal = FileVaultWriteAuthorization.execute(username: username, guid: id, plan: plan,
+                                                             gate: gate(), refresher: refresher) {
+            return .refreshRequired(plan, refusal)
+        }
         guard guid(username) == id, tokenEnabled(username) == true, isCryptoUser(id) == true else {
             return .refreshRequired(plan, .postcheckFailed)
         }

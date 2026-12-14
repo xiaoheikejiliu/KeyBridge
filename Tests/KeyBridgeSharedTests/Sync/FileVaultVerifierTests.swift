@@ -33,16 +33,19 @@ final class FileVaultVerifierTests: XCTestCase {
             }
         }
 
-        func refresh(username: String, guid: UUID, plan: TokenRefreshPlan) -> Bool {
-            XCTAssertEqual(username, "alice")
+        func refresh(authorization: consuming FileVaultWriteAuthorization) -> Bool {
+            let target = authorization.username
+            let guid = authorization.guid
+            let plan = authorization.plan
+            XCTAssertEqual(target, "alice")
             XCTAssertEqual(guid, id)
             writes.withLock { $0.append(plan) }
             return true
         }
 
-        func check(uid: uid_t = 0, authorized: Bool = true) -> FileVaultStatus {
+        func check(uid: uid_t = 0, authorized: Bool = true, trusted: Bool = true) -> FileVaultStatus {
             SystemFileVaultVerifier(runner: self, guid: { _ in id },
-                                    gate: { TokenWriteGate(uid: uid, authorized: authorized) },
+                                    gate: { TokenWriteGate(uid: uid, authorized: authorized, trustedDaemon: trusted) },
                                     refresher: self).verifyAndPlan(username: "alice")
         }
     }
@@ -84,6 +87,12 @@ final class FileVaultVerifierTests: XCTestCase {
         let wrongID = Fixture(users: Self.row(UUID()))
         XCTAssertEqual(wrongID.check(uid: 501), .refreshRequired(.cryptoUser, .rootRequired))
         XCTAssertTrue(wrongID.writes.withLock { $0.isEmpty })
+    }
+
+    func testRootAndExplicitWriteFlagAloneCannotIssuePermit() {
+        let fixture = Fixture(token: Self.disabled)
+        XCTAssertEqual(fixture.check(trusted: false), .refreshRequired(.secureToken, .untrustedProcess))
+        XCTAssertTrue(fixture.writes.withLock { $0.isEmpty })
     }
 
     func testRefreshRechecksAndNeverLoops() {
