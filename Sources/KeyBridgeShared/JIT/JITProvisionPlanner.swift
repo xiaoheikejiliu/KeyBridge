@@ -42,6 +42,14 @@ public enum JITProvisionPlan: Equatable, Sendable {
 }
 
 public enum JITProvisionPlanner {
+    static func conflicts(_ path: String, with name: String) -> Bool {
+        var components: [Substring] = []
+        for part in path.lowercased().split(separator: "/") where part != "." {
+            if part == ".." { _ = components.popLast() } else { components.append(part) }
+        }
+        return components == ["users", Substring(name)]
+    }
+
     public static func plan(identity: JITIdentity, snapshot: JITLocalSnapshot,
                             policy: ADGroupPrivilegeMapper) -> JITProvisionPlan {
         guard ADGroupPrivilegeMapper.isValidShortName(identity.username) else { return .blocked(.invalidName) }
@@ -51,13 +59,7 @@ public enum JITProvisionPlanner {
             return existing.count == 1 ? .alreadyExists(uid: uid) : .blocked(.ambiguousName)
         }
         guard !policy.isBlocked(username: name, memberOf: identity.memberOf) else { return .blocked(.denied) }
-        guard !snapshot.homes.contains(where: { path in
-            var components: [Substring] = []
-            for part in path.lowercased().split(separator: "/") where part != "." {
-                if part == ".." { _ = components.popLast() } else { components.append(part) }
-            }
-            return components == ["users", Substring(name)]
-        }) else { return .blocked(.homeConflict) }
+        guard !snapshot.homes.contains(where: { conflicts($0, with: name) }) else { return .blocked(.homeConflict) }
 
         var uid: uid_t = 501
         while snapshot.usedUIDs.contains(uid) {
