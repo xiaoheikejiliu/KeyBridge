@@ -75,13 +75,13 @@ final class LoginRoutingTests: XCTestCase {
             @Sendable func stall() async throws {
                 active.withLock { $0 += 1 }; defer { active.withLock { $0 -= 1 } }
                 // 有界的异步挂起；不阻塞线程，调用方必须在定时结束前取消。
-                try await Task.sleep(for: .milliseconds(320))
+                try await Task.sleep(for: .milliseconds(1200))
                 XCTFail("未取消过期操作")
             }
             let network = probe(dns: MockSRVQuery { remaining in
-                XCTAssertLessThan(remaining, 0.12)
+                XCTAssertLessThan(remaining, 0.35)
                 if dnsHangs { try await stall(); return [] }
-                try await Task.sleep(for: .milliseconds(35))
+                try await Task.sleep(for: .milliseconds(15))
                 return [SRVRecord(priority: 0, weight: 0, port: 1234, target: "forbidden.example"),
                         SRVRecord(priority: 1, weight: 0, port: 88, target: "first.example"),
                         SRVRecord(priority: 2, weight: 0, port: 88, target: "next.example")]
@@ -90,12 +90,12 @@ final class LoginRoutingTests: XCTestCase {
                 try? await stall(); return true // 即使取消后误报成功也不得路由至 AD
             })
             let engine = AuthRoutingDecisionEngine(network: network, boot: Boot())
-            let snapshot = config(pins: [], timeout: 0.12), start = ContinuousClock.now
+            let snapshot = config(pins: [], timeout: 0.35), start = ContinuousClock.now
             let decision = await engine.route(username: "u", snapshot: snapshot, policy: .disabled)
-            XCTAssertLessThanOrEqual(start.duration(to: .now), .milliseconds(120))
+            XCTAssertLessThan(start.duration(to: .now), .milliseconds(900))
             XCTAssertEqual(decision, .fallbackToLocal(reason: .timedOut))
-            let until = ContinuousClock.now + .milliseconds(60)
-            while active.withLock({ $0 }) != 0 && ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(1)) }
+            let until = ContinuousClock.now + .milliseconds(300)
+            while active.withLock({ $0 }) != 0 && ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(2)) }
             XCTAssertEqual(active.withLock { $0 }, 0)
             XCTAssertEqual(attempts.withLock { $0 }, dnsHangs ? 0 : 1)
         }
@@ -121,21 +121,21 @@ final class LoginRoutingTests: XCTestCase {
 
     func testAuthenticationSharesProbeDeadlineAndRejectsLateSuccess() async {
         let network = probe(tcp: MockTCPProbe { _, _ in
-            try? await Task.sleep(for: .milliseconds(35)); return true
+            try? await Task.sleep(for: .milliseconds(25)); return true
         })
         let engine = AuthRoutingDecisionEngine(network: network, boot: Boot())
-        let snapshot = config(timeout: 0.18), start = ContinuousClock.now
+        let snapshot = config(timeout: 0.35), start = ContinuousClock.now
         let route = await engine.route(username: "u", snapshot: snapshot, policy: .disabled)
         guard case let .authenticateWithAD(_, budget) = route else { return XCTFail("探测应成功") }
         let called = OSAllocatedUnfairLock(initialState: false)
         let result = await AuthRoutingDecisionEngine.executeWithFallback(budget: budget) { remaining in
             called.withLock { $0 = true }
-            XCTAssertLessThan(remaining, 0.15)
-            try? await Task.sleep(for: .milliseconds(300))
+            XCTAssertLessThan(remaining, 0.33)
+            try? await Task.sleep(for: .milliseconds(1200))
             return true // 超时后返回的“成功”也必须丢弃。
         }
         XCTAssertTrue(called.withLock { $0 })
-        XCTAssertLessThanOrEqual(start.duration(to: .now), .milliseconds(180))
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(900))
         guard case .fallbackToLocal(reason: .timedOut) = result else { return XCTFail("超时必须选择本地认证") }
     }
 

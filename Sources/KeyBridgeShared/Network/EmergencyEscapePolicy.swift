@@ -12,7 +12,8 @@ public struct EmergencyEscapePolicy: Equatable, Sendable {
     private init() { enabled = false; adminAccounts = []; trigger = nil }
 
     public init(enabled: Bool, adminAccounts: [String], trigger: String? = nil) throws {
-        guard adminAccounts.allSatisfy(Self.validToken), trigger.map(Self.validToken) != false else {
+        guard adminAccounts.count <= ManagedPolicyLimits.maxEntries,
+              adminAccounts.allSatisfy(Self.validToken), trigger.map(Self.validToken) != false else {
             throw EscapePolicyError.invalidManagedPolicy
         }
         self.enabled = enabled; self.adminAccounts = Set(adminAccounts); self.trigger = trigger
@@ -28,26 +29,22 @@ public struct EmergencyEscapePolicy: Equatable, Sendable {
 
     /// 在配置刷新时加载并缓存，勿在登录关键路径同步访问偏好服务。未强制下发的值一律忽略。
     public static func loadManaged() throws -> Self {
-        let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
-        guard CFPreferencesAppSynchronize(domain) else { throw EscapePolicyError.invalidManagedPolicy }
-        var values: [String: Any] = [:]
-        for key in ["emergencyEscapeEnabled", "emergencyEscapeAccounts", "emergencyEscapeTrigger"] {
-            guard CFPreferencesAppValueIsForced(key as CFString, domain) else { continue }
-            guard let value = CFPreferencesCopyAppValue(key as CFString, domain) else { throw EscapePolicyError.invalidManagedPolicy }
-            values[key] = value
-        }
-        return try parseManaged(values)
+        try loadManaged(from: SystemPreferencesReader())
+    }
+
+    static func loadManaged(from reader: SystemPreferencesReader) throws -> Self {
+        let raw = reader.read()
+        guard raw.failedKeys.isEmpty else { throw EscapePolicyError.invalidManagedPolicy }
+        return try parseManaged(raw.values.filter { name, _ in
+            ConfigKey(rawValue: name).map(raw.forcedKeys.contains) == true
+        })
     }
 
     static func parseManaged(_ values: [String: Any]) throws -> Self {
-        let flag = values["emergencyEscapeEnabled"] as? NSNumber
-        guard values["emergencyEscapeEnabled"] == nil || flag.map({ CFGetTypeID($0) == CFBooleanGetTypeID() }) == true,
-              values["emergencyEscapeAccounts"] == nil || values["emergencyEscapeAccounts"] is [String],
-              values["emergencyEscapeTrigger"] == nil || values["emergencyEscapeTrigger"] is String else {
+        guard let policy = KeyBridgeConfig.parse(values).config.makeEmergencyEscapePolicy() else {
             throw EscapePolicyError.invalidManagedPolicy
         }
-        return try .init(enabled: flag?.boolValue ?? false, adminAccounts: values["emergencyEscapeAccounts"] as? [String] ?? [],
-                         trigger: values["emergencyEscapeTrigger"] as? String)
+        return policy
     }
 }
 
