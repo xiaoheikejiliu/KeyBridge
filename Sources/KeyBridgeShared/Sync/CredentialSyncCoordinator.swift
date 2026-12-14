@@ -1,0 +1,161 @@
+public enum ODStatus: Sendable, Equatable {
+    case notAttempted, inSync, localAccountMissing, indeterminate, oldPasswordRequired
+    case busy, cancelled, invalidInput, bufferUnavailable, rejected, updated
+    /// 只允许后续独立核对，不得据此重放写请求。
+    case outcomeUnknown(LocalUpdateError)
+}
+
+public enum KeychainStatus: Sendable, Equatable {
+    case notAttempted, resetDenied, reencrypted, archivedAndRebuilt, failed(KeychainSyncError)
+}
+
+public enum PrebootConsistencyNote: Sendable, Equatable {
+    case notChecked, fileVaultDisabled
+    /// SecureToken 和 APFS 身份一致，不等于验证过 EFI 解锁口令。
+    case membershipOnly
+    /// 冷启动可能仍需上次成功同步的旧口令；预启动阶段不能联系 AD。
+    case lastSyncedPasswordMayBeRequired
+}
+
+public struct CredentialSyncResult: Sendable, Equatable {
+    public let odStatus: ODStatus
+    public let keychainStatus: KeychainStatus
+    public let fileVaultStatus: FileVaultStatus
+
+    public var prebootConsistencyNote: PrebootConsistencyNote {
+        switch fileVaultStatus {
+        case .disabled: return .fileVaultDisabled
+        case .membershipVerified, .refreshedAndVerified: return .membershipOnly
+        default:
+            switch odStatus {
+            case .updated, .outcomeUnknown: return .lastSyncedPasswordMayBeRequired
+            default: return .notChecked
+            }
+        }
+    }
+
+    public var shouldPromptOnNextColdBoot: Bool {
+        prebootConsistencyNote == .lastSyncedPasswordMayBeRequired || prebootConsistencyNote == .membershipOnly
+    }
+
+    fileprivate init(_ od: ODStatus, _ keychain: KeychainStatus = .notAttempted, _ vault: FileVaultStatus = .notAttempted) {
+        odStatus = od
+        keychainStatus = keychain
+        fileVaultStatus = vault
+    }
+
+    fileprivate var event: KeyBridgeLog.Event {
+        switch odStatus {
+        case .inSync: return .succeeded
+        case .outcomeUnknown(.timedOut): return .timedOut
+        case .updated:
+            switch fileVaultStatus {
+            case .disabled, .membershipVerified, .refreshedAndVerified: return .updated
+            default: return .failed
+            }
+        default: return .failed
+        }
+    }
+}
+
+/// 一个实例由同一客户端复用。跨 await 显式保留账号占位，拒绝并发重入而不是排队重放。
+public actor CredentialSyncCoordinator {
+    private let detector: PasswordDriftDetector
+    private let updater: any LocalPasswordUpdater
+    private let keychain: any KeychainSyncAdapter
+    private let fileVault: any FileVaultTokenVerifier
+    private let resetPolicy: KeychainResetPolicy
+    private var active = Set<String>()
+
+    public init(detector: PasswordDriftDetector = PasswordDriftDetector(),
+                updater: any LocalPasswordUpdater = DaemonClient(),
+                keychain: any KeychainSyncAdapter = LoginKeychainAdapter(),
+                fileVault: any FileVaultTokenVerifier = SystemFileVaultVerifier(),
+                resetPolicy: KeychainResetPolicy = .deny) {
+        self.detector = detector
+        self.updater = updater
+        self.keychain = keychain
+        self.fileVault = fileVault
+        self.resetPolicy = resetPolicy
+    }
+
+    /// 仅在 AD 验证通过后调用；消耗所有输入。nil 表示待询问旧口令，不等于用户同意归档。
+    /// forgottenKeychainPassword 需用户明确选择，并受独立策略约束；这不授予 OD 重置权。
+    public func synchronize(username: String, newPassword: SecureBuffer, oldPassword: SecureBuffer? = nil,
+                            forgottenKeychainPassword: Bool = false) async -> CredentialSyncResult {
+        defer { newPassword.wipe(); oldPassword?.wipe() }
+        KeyBridgeLog.record(.started, category: .sync)
+        let result = await perform(username: username, new: newPassword, old: oldPassword,
+                                   reset: forgottenKeychainPassword)
+        KeyBridgeLog.record(result.event, category: .sync)
+        return result
+    }
+
+    private func perform(username: String, new: SecureBuffer, old: SecureBuffer?, reset: Bool) async -> CredentialSyncResult {
+        guard !Task.isCancelled else { return .init(.cancelled) }
+        guard new !== old, new.validSyncInput, old?.validSyncInput != false else { return .init(.invalidInput) }
+        guard active.insert(username).inserted else { return .init(.busy) }
+        defer { active.remove(username) }
+        guard let probe = try? new.syncCopy() else { return .init(.bufferUnavailable) }
+        switch detector.detect(username: username, newPassword: probe) {
+        case .inSync: return .init(.inSync)
+        case .localAccountMissing: return .init(.localAccountMissing) // M08 JIT
+        case .indeterminate: return .init(.indeterminate)
+        case .drifted: break
+        }
+        // 在任何不可逆写入前处理策略拒绝和等待用户输入的分支。
+        if reset && resetPolicy == .deny { return .init(.notAttempted, .resetDenied) }
+        guard old != nil || reset else { return .init(.oldPasswordRequired) }
+        guard !Task.isCancelled else { return .init(.cancelled) }
+        let od = await updateOnce(username: username, new: new, old: old)
+        guard od == .updated else { return .init(od) }
+
+        // OD 已提交，不能反向改密。即使任务在成功回复后被取消，也先完成钥匙串步骤。
+        let status: KeychainStatus
+        do {
+            defer { new.wipe(); old?.wipe() }
+            if reset {
+                old?.wipe()
+                try keychain.archiveAndRebuild(username: username, newPassword: new)
+                status = .archivedAndRebuilt
+            } else if let old {
+                try keychain.reencrypt(username: username, oldPassword: old, newPassword: new)
+                status = .reencrypted
+            } else { return .init(od, .failed(.invalidInput)) }
+        } catch { return .init(od, .failed(error)) }
+        return .init(od, status, fileVault.verifyAndPlan(username: username))
+    }
+
+    private func updateOnce(username: String, new: SecureBuffer, old: SecureBuffer?) async -> ODStatus {
+        // XPC 会消耗两份口令；适配器即便抛错或没有履行清零契约，也不能泄漏副本。
+        do {
+            let next = try new.syncCopy()
+            defer { next.wipe() }
+            let previous = try old?.syncCopy()
+            defer { previous?.wipe() }
+            do {
+                try await updater.update(username: username, oldPassword: previous, newPassword: next)
+                return .updated
+            } catch {
+                switch error {
+                case .oldPasswordRequired: return .oldPasswordRequired
+                case .rejected: return .rejected
+                case .timedOut, .disconnected, .outcomeUnknown: return .outcomeUnknown(error)
+                }
+            }
+        } catch { return .bufferUnavailable }
+    }
+}
+
+private extension SecureBuffer {
+    var validSyncInput: Bool {
+        withUnsafeBytes { bytes in
+            !bytes.contains(0) && !transcode(bytes.makeIterator(), from: UTF8.self, to: UTF16.self,
+                                             stoppingOnError: true, into: { _ in })
+        }
+    }
+
+    func syncCopy() throws -> SecureBuffer {
+        try withUnsafeBytes { try SecureBuffer(copying: $0) }
+    }
+}
