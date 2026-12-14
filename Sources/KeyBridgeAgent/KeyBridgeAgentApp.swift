@@ -3,10 +3,125 @@ import SwiftUI
 
 @main
 struct KeyBridgeAgentApp: App {
+    @StateObject private var model = AgentViewModel(store: ConfigStore(), notifications: SystemNotifications())
+    @State private var credentials = CredentialWindows()
+
     var body: some Scene {
-        MenuBarExtra("KeyBridge", systemImage: "key") {
-            Text("KeyBridge 尚未启用同步")
-            Button("退出") { NSApplication.shared.terminate(nil) }
+        MenuBarExtra {
+            AgentMenu(model: model, windows: credentials)
+        } label: {
+            Image(nsImage: model.state.icon.image)
+                .renderingMode(.original)
+                .accessibilityLabel("KeyBridge：\(model.state.passwordSummary)")
+        }
+    }
+}
+
+private struct AgentMenu: View {
+    @ObservedObject var model: AgentViewModel
+    let windows: CredentialWindows
+
+    var body: some View {
+        let state = model.state
+        Text("域：\(state.config.adDomain ?? "未配置")")
+        Text("Realm：\(state.config.kerberosRealm ?? "未配置")")
+        Text("Kerberos：\(state.ticketSummary)")
+        Text("域密码：\(state.passwordSummary)")
+        Text("服务健康：\(state.healthSummary)")
+        if state.configurationWarning { Text("请检查托管配置与服务地址") }
+        Divider()
+        Text("上次成功同步：\(state.lastSyncAt?.formatted(date: .numeric, time: .shortened) ?? "本次会话尚无记录")")
+        if let sync = state.lastSyncResult { Text("上次同步：\(sync.message)") }
+        if state.isBusy { Text("正在处理，请稍候…") }
+        else if let result = state.lastResult, result != state.lastSyncResult { Text(result.message) }
+        Divider()
+        ForEach(AgentAction.allCases, id: \.self) { action in
+            Button(action.title) { windows.open(action, model: model) }
+                .disabled(state.isBusy || state.config.kerberosRealm == nil ||
+                          (action == .manualSync && !state.config.allowManualSync))
+        }
+        Button("立即刷新") { model.refresh() }.disabled(state.isBusy)
+        Divider()
+        Button("退出 KeyBridge") {
+            model.stop()
+            NSApplication.shared.terminate(nil)
+        }.disabled(state.isBusy)
+    }
+}
+
+private extension AgentIcon {
+    var image: NSImage {
+        let symbol: String
+        let color: NSColor
+        switch self {
+        case .normal: (symbol, color) = ("key.fill", .systemGreen)
+        case .warning: (symbol, color) = ("exclamationmark.triangle.fill", .systemOrange)
+        case .expired: (symbol, color) = ("xmark.octagon.fill", .systemRed)
+        case .unknown: (symbol, color) = ("questionmark.circle", .secondaryLabelColor)
+        }
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "KeyBridge")?
+            .withSymbolConfiguration(.init(paletteColors: [color])) ?? NSImage()
+        image.isTemplate = false
+        return image
+    }
+}
+
+private extension AgentState {
+    var healthSummary: String {
+        switch daemonAvailable {
+        case true: "本地服务正常"
+        case false: "本地服务不可用"
+        case nil: "待检查"
+        }
+    }
+
+    var ticketSummary: String {
+        switch ticket {
+        case nil: "未知"
+        case .missing: "未登录"
+        case .expired: "已过期"
+        case let .valid(expiry): "有效至 \(expiry.formatted(date: .numeric, time: .shortened))"
+        }
+    }
+
+    var passwordSummary: String {
+        switch passwordStatus {
+        case .unknown: "离线或未知"
+        case .locked: "账号已锁定"
+        case .disabled: "账号已停用"
+        case .expired: "已过期"
+        case .neverExpires: "永不过期"
+        case let .valid(_, days): "剩余 \(days) 天"
+        }
+    }
+}
+
+extension AgentAction {
+    var title: String {
+        switch self {
+        case .login: "登录域账号"
+        case .changePassword: "修改域密码"
+        case .manualSync: "手动同步密码"
+        }
+    }
+}
+
+extension AgentPasswordResult {
+    var message: String {
+        switch self {
+        case .loggedIn: "域账号登录成功"
+        case .synced: "本地密码和登录钥匙串已同步"
+        case .cancelled: "操作已取消"
+        case .invalidInput: "请检查账号、口令及域配置"
+        case .unavailable: "配置已变更或服务不可用，请重新打开窗口"
+        case .manualSyncDisabled: "策略已禁用手动同步"
+        case .authenticationFailed: "域认证未通过，请检查凭据和网络"
+        case .changeFailed: "域改密未成功，未执行本地同步"
+        case .confirmedOldPassword: "旧域密码仍有效，未执行本地同步"
+        case .indeterminate: "域改密结果未知，未同步。请先核实域密码，勿重复改密"
+        case .localSyncUnconfirmed(true): "域密码已更新，本地同步未确认，未更新钥匙串"
+        case .localSyncUnconfirmed(false): "域验证通过，本地同步未确认，未更新钥匙串"
+        case .keychainNotUpdated: "本地密码已同步，登录钥匙串未完成更新，请联系 IT"
         }
     }
 }
