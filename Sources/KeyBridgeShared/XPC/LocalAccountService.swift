@@ -2,7 +2,8 @@ import Foundation
 import OpenDirectory
 
 protocol LocalAccountService: Sendable {
-    func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws
+    func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer,
+                        afterChange: (UUID?) throws -> Void) throws
 }
 
 enum LocalAccountPolicy {
@@ -59,20 +60,28 @@ struct OpenDirectoryLocalAccountService: LocalAccountService {
         self.lookup = lookup
     }
 
-    func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws {
+    func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer,
+                        afterChange: (UUID?) throws -> Void = { _ in }) throws {
         try LocalAccountPolicy.validate(username: username)
         if callerUID == 0 {
             // root 可以代表不同用户；只有查询并授权后才知道应计入哪个 UID。
             let target = try lookup(username, callerUID)
             try limiter.attempt(uid: target.uid) {
-                try change(target.record, oldPassword, newPassword)
+                try changeAndVerify(target.record)
             }
         } else {
             // 非 root 只允许操作本人，目录查询之前就能按内核提供的 UID 占位并限流。
             try limiter.attempt(uid: callerUID) {
                 let target = try lookup(username, callerUID)
-                try change(target.record, oldPassword, newPassword)
+                try changeAndVerify(target.record)
             }
+        }
+
+        func changeAndVerify(_ record: ODRecordRef) throws {
+            let values = ODRecordCopyValues(record, kODAttributeTypeGUID, nil)?.takeRetainedValue() as? [String]
+            let guid = values?.count == 1 ? values?.first.flatMap(UUID.init(uuidString:)) : nil
+            try change(record, oldPassword, newPassword)
+            try afterChange(guid)
         }
     }
 
@@ -80,7 +89,7 @@ struct OpenDirectoryLocalAccountService: LocalAccountService {
         let path = LocalAccountPolicy.localNode
         let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
                     kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
-                    kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory] as CFArray
+                    kODAttributeTypeUserShell, kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID] as CFArray
         guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
               let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
               ODNodeGetName(node)?.takeUnretainedValue() as String? == path else {

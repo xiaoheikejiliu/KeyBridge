@@ -29,6 +29,13 @@ public struct DaemonClient: Sendable {
         try await request { proxy, finish in proxy.health { finish($0) } }
     }
 
+    public func reportAgentHealth(_ report: AgentHealthReport) async throws {
+        let payload = try report.encoded()
+        _ = try await request { proxy, finish in proxy.ping { finish($0) } } then: { proxy, finish in
+            proxy.reportAgentHealth(payload, withReply: finish)
+        }
+    }
+
     /// 消耗两份独立的 UTF-8 缓冲区，包括失败和取消路径。
     public func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws {
         defer { oldPassword.wipe(); newPassword.wipe() }
