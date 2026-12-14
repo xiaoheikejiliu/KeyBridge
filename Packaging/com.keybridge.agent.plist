@@ -5,4 +5,9 @@
     <key>ProgramArguments</key><array><string>/Applications/KeyBridgeAgent.app/Contents/MacOS/KeyBridgeAgent</string></array>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
     <key>RunAtLoad</key><true/>
+    <!-- 非正常退出才重启，保留菜单主动退出的语义。 -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key><false/>
+    </dict>
 </dict></plist>
