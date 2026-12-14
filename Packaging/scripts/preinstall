@@ -6,7 +6,7 @@ export PATH
 source "$(dirname -- "$0")/payload-paths.sh"
 require_live_install "$@"
 for path in "${bundle_dirs[@]}"; do check_path d "$path"; done
-for path in "${executables[@]}" "${plists[@]}"; do check_path f "$path"; done
+for path in "${executables[@]}" "${plists[@]}" "${resources[@]}"; do check_path f "$path"; done
 # 仅验证已存在的旧配置，不修改它们；新配置在打包和 postinstall 时验证。
 for path in "${plists[@]}"; do
     if [[ -f $path ]]; then plutil -lint -- "$path"; fi
