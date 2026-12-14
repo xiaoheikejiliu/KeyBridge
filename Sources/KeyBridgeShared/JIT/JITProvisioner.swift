@@ -31,8 +31,8 @@ protocol JITDirectory: Sendable {
 }
 
 public struct JITProvisioner: Sendable {
-    private static let systemLane = GSSCallLane()
-    private let lane: GSSCallLane
+    private static let systemLane = JITWriteLane()
+    private let lane: JITWriteLane
     private let runner: any JITCommandRunner
     private let directory: any JITDirectory
     private let effectiveUID: @Sendable () -> uid_t
@@ -45,7 +45,7 @@ public struct JITProvisioner: Sendable {
     }
 
     init(runner: any JITCommandRunner, directory: any JITDirectory, effectiveUID: @escaping @Sendable () -> uid_t,
-         lane: GSSCallLane = GSSCallLane(), budget: TimeInterval = 10, stepLimit: TimeInterval = 2) {
+         lane: JITWriteLane = JITWriteLane(), budget: TimeInterval = 10, stepLimit: TimeInterval = 2) {
         self.runner = runner
         self.directory = directory
         self.effectiveUID = effectiveUID
@@ -77,36 +77,29 @@ public struct JITProvisioner: Sendable {
             return .invalidPassword
         }
         defer { pending.wipe() }
-        do {
-            return try await lane.run(until: deadline) { check in
-                execute(auth, pending, until: deadline, check: check)
-            }
-        } catch KerberosError.busy {
-            KeyBridgeLog.record(.failed, category: .jit)
-            return .busy
-        } catch is CancellationError {
-            KeyBridgeLog.record(.failed, category: .jit)
-            return .cancelled
-        } catch {
-            KeyBridgeLog.record(.timedOut, category: .jit)
-            return .timedOut
+        let result = await lane.run(until: deadline) { reply in
+            execute(auth, pending, reply: reply)
         }
+        switch result {
+        case .busy, .cancelled: KeyBridgeLog.record(.failed, category: .jit)
+        case .timedOut: KeyBridgeLog.record(.timedOut, category: .jit)
+        default: break
+        }
+        return result
     }
 
-    private func execute(_ auth: JITWriteAuthorization, _ pending: SecureBuffer, until deadline: DispatchTime,
-                         check: GSSCallLane.Check) -> JITProvisionResult {
+    private func execute(_ auth: JITWriteAuthorization, _ pending: SecureBuffer, reply: JITWriteReply) {
         // 正向操作最多占用 7.5s；原生阻塞超时后禁止继续正向写入。
-        let forward = deadline - budget * 0.25
+        let forward = reply.deadline - budget * 0.25
         var current = JITStep.preflight
         var undo = [JITStep]()
         func step(_ step: JITStep, _ body: (DispatchTime) throws -> Void) throws {
             current = step
             let limit = min(forward, .now() + stepLimit)
-            try check()
+            try reply.check()
             try authorize(until: limit)
             try body(limit)
             try authorize(until: limit)
-            try check()
         }
         do {
             try step(.preflight) { _ in try directory.preflight(auth) }
@@ -116,7 +109,7 @@ public struct JITProvisioner: Sendable {
             }
             try step(.initializeHome) { limit in
                 try directory.checkHome(auth)
-                try check()
+                try reply.check()
                 try authorize(until: limit)
                 undo.append(.removeHome)
                 try runner.run(.initializeHome, authorization: auth, until: limit)
@@ -132,14 +125,17 @@ public struct JITProvisioner: Sendable {
             try step(.setPassword) { limit in
                 try pending.withConsumedPassword { try directory.setPassword($0, auth: auth, until: limit) }
             }
+            // 不能先检查取消再返回成功：取消可能在二者之间抢到回执。
+            guard reply.finish(.created(uid: auth.plan.uid)) else { throw CancellationError() }
             KeyBridgeLog.record(.succeeded, category: .jit)
-            return .created(uid: auth.plan.uid)
         } catch {
             pending.wipe()
             let timeout = error as? JITWriteError == .timedOut || DispatchTime.now() >= forward
             KeyBridgeLog.record(timeout ? .timedOut : .failed, category: .jit)
-            let results = undo.reversed().map { compensate($0, auth: auth, until: deadline) }
-            return .failed(step: current, timedOut: timeout, rollback: results)
+            // 从实际开始补偿的时刻独立计时，不延长调用方的 10s 等待预算。
+            let rollbackDeadline = DispatchTime.now() + 5
+            let results = undo.reversed().map { compensate($0, auth: auth, until: rollbackDeadline) }
+            reply.finish(.failed(step: current, timedOut: timeout, rollback: results))
         }
     }
 
@@ -150,8 +146,7 @@ public struct JITProvisioner: Sendable {
 
     private func compensate(_ step: JITStep, auth: JITWriteAuthorization, until deadline: DispatchTime) -> JITRollback {
         // 如 OD 在看门狗释放调用方后才返回，仍在独占通道中补偿；不得与新建号并行。
-        let now = DispatchTime.now()
-        let limit = now < deadline ? min(deadline, now + 1) : now + 1
+        let limit = min(deadline, DispatchTime.now() + 2)
         func attempt() throws {
             try authorize(until: limit)
             switch step {

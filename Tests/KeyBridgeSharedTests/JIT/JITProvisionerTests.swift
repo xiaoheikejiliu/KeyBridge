@@ -8,6 +8,7 @@ private final class Trace: Sendable {
     let pause: JITStep?
     let failOnce: JITStep?
     let resume = DispatchSemaphore(value: 0)
+    let cleanupLimits = OSAllocatedUnfairLock(initialState: [DispatchTime]())
     var steps: [JITStep] { events.withLock { $0 } }
 
     init(failures: Set<JITStep> = [], pause: JITStep? = nil, failOnce: JITStep? = nil) {
@@ -32,6 +33,7 @@ private struct MockOD: JITDirectory {
     func checkHome(_ auth: JITWriteAuthorization) throws {}
     func setAdmin(_ enabled: Bool, auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
         XCTAssertEqual(auth.plan.role, .admin)
+        if !enabled { trace.cleanupLimits.withLock { $0.append(deadline) } }
         try trace.visit(enabled ? .addAdmin : .removeAdmin)
     }
     func publishHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws { try trace.visit(.publishHome) }
@@ -39,8 +41,14 @@ private struct MockOD: JITDirectory {
         XCTAssertEqual(CFStringGetLength(value), 7)
         try trace.visit(.setPassword)
     }
-    func removeHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws { try trace.visit(.removeHome) }
-    func deleteAccount(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws { try trace.visit(.deleteAccount) }
+    func removeHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
+        trace.cleanupLimits.withLock { $0.append(deadline) }
+        try trace.visit(.removeHome)
+    }
+    func deleteAccount(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
+        trace.cleanupLimits.withLock { $0.append(deadline) }
+        try trace.visit(.deleteAccount)
+    }
 }
 
 private struct FakeRunner: JITCommandRunner {
@@ -170,6 +178,37 @@ final class JITProvisionerTests: XCTestCase {
         trace.resume.signal()
         try await wait(for: .deleteAccount, trace: trace)
         XCTAssertEqual(trace.steps, [.preflight, .createAccount, .deleteAccount])
+    }
+
+    func testCancellationWinsPasswordCommitAndRollbackHasFreshBudget() async throws {
+        let trace = Trace(pause: .setPassword)
+        let worker = engine(trace, budget: 1)
+        let work = Task { try await run(worker, plan: admin, auth: .simulated(for: admin)) }
+        try await wait(for: .setPassword, trace: trace)
+        work.cancel()
+        let result = try await work.value
+        XCTAssertEqual(result, .cancelled)
+        // 模拟 OD 已成功设密，但取消先获得提交回执。此处没有下一次正向检查。
+        let start = DispatchTime.now()
+        trace.resume.signal()
+        try await wait(for: .deleteAccount, trace: trace)
+        XCTAssertEqual(trace.steps.suffix(4), [.setPassword, .removeAdmin, .removeHome, .deleteAccount])
+        let limits = trace.cleanupLimits.withLock { $0 }
+        XCTAssertEqual(limits.count, 3)
+        for limit in limits {
+            XCTAssertGreaterThan(limit, start + 1.5)
+            XCTAssertLessThanOrEqual(limit, start + 5)
+        }
+    }
+
+    func testCommitReceiptIsSingleWinnerEvenBeforeContinuationInstall() async {
+        let accepted = JITWriteReply(deadline: .now() + 1)
+        XCTAssertTrue(accepted.finish(.created(uid: 501)))
+        XCTAssertFalse(accepted.finish(.cancelled))
+        let expired = JITWriteReply(deadline: .now())
+        XCTAssertFalse(expired.finish(.created(uid: 501)))
+        let result = await withCheckedContinuation { _ = expired.install($0) }
+        XCTAssertEqual(result, .timedOut)
     }
 
     func testCancelledRequestWipesAndRollsBack() async throws {
