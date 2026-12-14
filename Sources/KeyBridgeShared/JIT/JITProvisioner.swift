@@ -22,7 +22,8 @@ public enum JITProvisionResult: Equatable, Sendable {
 protocol JITDirectory: Sendable {
     func preflight(_ auth: JITWriteAuthorization) throws
     func create(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws
-    func checkCommand(_ command: JITCommand, auth: JITWriteAuthorization) throws
+    func checkHome(_ auth: JITWriteAuthorization) throws
+    func setAdmin(_ enabled: Bool, auth: JITWriteAuthorization, until deadline: DispatchTime) throws
     func publishHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws
     func setPassword(_ value: CFString, auth: JITWriteAuthorization, until deadline: DispatchTime) throws
     func removeHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws
@@ -107,23 +108,24 @@ public struct JITProvisioner: Sendable {
             try authorize(until: limit)
             try check()
         }
-        func command(_ action: JITCommand, undo compensation: JITStep, until limit: DispatchTime) throws {
-            try directory.checkCommand(action, auth: auth)
-            try check()
-            try authorize(until: limit)
-            // 子进程即便非零退出也可能已经产生部分副作用。
-            undo.append(compensation)
-            try runner.run(action, authorization: auth, until: limit)
-        }
         do {
             try step(.preflight) { _ in try directory.preflight(auth) }
             try step(.createAccount) { limit in
                 undo.append(.deleteAccount)
                 try directory.create(auth, until: limit)
             }
-            try step(.initializeHome) { try command(.initializeHome, undo: .removeHome, until: $0) }
+            try step(.initializeHome) { limit in
+                try directory.checkHome(auth)
+                try check()
+                try authorize(until: limit)
+                undo.append(.removeHome)
+                try runner.run(.initializeHome, authorization: auth, until: limit)
+            }
             if auth.plan.role == .admin {
-                try step(.addAdmin) { try command(.addAdmin, undo: .removeAdmin, until: $0) }
+                try step(.addAdmin) { limit in
+                    undo.append(.removeAdmin)
+                    try directory.setAdmin(true, auth: auth, until: limit)
+                }
             }
             try step(.publishHome) { try directory.publishHome(auth, until: $0) }
             // 最后才设置口令，未完成的账号不能用于登录。
@@ -153,10 +155,7 @@ public struct JITProvisioner: Sendable {
         func attempt() throws {
             try authorize(until: limit)
             switch step {
-            case .removeAdmin:
-                try directory.checkCommand(.removeAdmin, auth: auth)
-                try authorize(until: limit)
-                try runner.run(.removeAdmin, authorization: auth, until: limit)
+            case .removeAdmin: try directory.setAdmin(false, auth: auth, until: limit)
             case .removeHome: try directory.removeHome(auth, until: limit)
             case .deleteAccount: try directory.deleteAccount(auth, until: limit)
             default: throw JITWriteError.denied

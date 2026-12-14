@@ -2,18 +2,11 @@ import Darwin
 import Foundation
 
 enum JITCommand: Sendable, Equatable {
-    case initializeHome, addAdmin, removeAdmin
+    case initializeHome
 
     // 不指定节点时 createhomedir 默认搜索所有域。写入及补偿均限定到本地目录。
     func argv(for plan: JITAccountPlan) -> [String] {
-        let node = LocalAccountPolicy.localNode
-        switch self {
-        case .initializeHome:
-            return ["/usr/sbin/createhomedir", "-c", "-u", plan.shortName, "-n", node]
-        case .addAdmin, .removeAdmin:
-            return ["/usr/sbin/dseditgroup", "-o", "edit", self == .addAdmin ? "-a" : "-d",
-                    plan.shortName, "-t", "user", "-n", node, "admin"]
-        }
+        ["/usr/sbin/createhomedir", "-c", "-u", plan.shortName, "-n", LocalAccountPolicy.localNode]
     }
 }
 
@@ -24,7 +17,6 @@ protocol JITCommandRunner: Sendable {
 struct SystemJITCommandRunner: JITCommandRunner {
     func run(_ command: JITCommand, authorization: JITWriteAuthorization, until deadline: DispatchTime) throws {
         try authorization.requireSystemWrite()
-        guard command == .initializeHome || authorization.plan.role == .admin else { throw JITWriteError.denied }
         let argv = command.argv(for: authorization.plan)
         let task = Process()
         task.executableURL = URL(fileURLWithPath: argv[0])

@@ -29,7 +29,11 @@ private struct MockOD: JITDirectory {
     let trace: Trace
     func preflight(_ auth: JITWriteAuthorization) throws { try trace.visit(.preflight) }
     func create(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws { try trace.visit(.createAccount) }
-    func checkCommand(_ command: JITCommand, auth: JITWriteAuthorization) throws {}
+    func checkHome(_ auth: JITWriteAuthorization) throws {}
+    func setAdmin(_ enabled: Bool, auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
+        XCTAssertEqual(auth.plan.role, .admin)
+        try trace.visit(enabled ? .addAdmin : .removeAdmin)
+    }
     func publishHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws { try trace.visit(.publishHome) }
     func setPassword(_ value: CFString, auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
         XCTAssertEqual(CFStringGetLength(value), 7)
@@ -45,15 +49,8 @@ private struct FakeRunner: JITCommandRunner {
         let argv = command.argv(for: authorization.plan)
         XCTAssertFalse(argv.joined().contains("Mock!42"))
         XCTAssertLessThanOrEqual(deadline, DispatchTime.now() + 2)
-        switch command {
-        case .initializeHome:
-            XCTAssertEqual(argv, ["/usr/sbin/createhomedir", "-c", "-u", "amy", "-n", "/Local/Default"])
-            try trace.visit(.initializeHome)
-        case .addAdmin, .removeAdmin:
-            XCTAssertEqual(argv, ["/usr/sbin/dseditgroup", "-o", "edit", command == .addAdmin ? "-a" : "-d",
-                                  "amy", "-t", "user", "-n", "/Local/Default", "admin"])
-            try trace.visit(command == .addAdmin ? .addAdmin : .removeAdmin)
-        }
+        XCTAssertEqual(argv, ["/usr/sbin/createhomedir", "-c", "-u", "amy", "-n", "/Local/Default"])
+        try trace.visit(.initializeHome)
     }
 }
 
@@ -86,6 +83,15 @@ final class JITProvisionerTests: XCTestCase {
             if plan.role == .admin { steps.append(.addAdmin) }
             XCTAssertEqual(trace.steps, steps + [.publishHome, .setPassword])
         }
+    }
+
+    func testAdminMembershipRejectsSameNameWithForeignGUID() async throws {
+        let auth = JITWriteAuthorization.simulated(for: admin)
+        let foreign = UUID().uuidString
+        XCTAssertThrowsError(try JITOpenDirectory.matchesMembership(auth, names: ["Amy"], ids: [foreign]))
+        XCTAssertThrowsError(try JITOpenDirectory.matchesMembership(auth, names: [], ids: [auth.guid.uuidString]))
+        XCTAssertTrue(try JITOpenDirectory.matchesMembership(auth, names: ["amy"], ids: [auth.guid.uuidString]))
+        XCTAssertFalse(try JITOpenDirectory.matchesMembership(auth, names: ["other"], ids: [foreign]))
     }
 
     func testRootTokenBindingAndReplay() async throws {
