@@ -1,0 +1,3 @@
+# pi-m09（Phase 2，L2）：M09 OD + Login Keychain + FileVault/SecureToken 三端原子协同同步
+^Sources/KeyBridgeShared/Sync/
+^Tests/KeyBridgeSharedTests/Sync/

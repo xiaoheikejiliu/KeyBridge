@@ -1,0 +1,4 @@
+# pi-m07（Phase 2，L2）：M07 KeyBridgeAuth.bundle 登录窗口拦截插件与 Daemon 接线
+^Sources/KeyBridgeAuthPlugin/
+^Sources/KeyBridgeShared/AuthPlugin/
+^Tests/KeyBridgeSharedTests/AuthPlugin/

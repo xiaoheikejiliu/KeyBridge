@@ -1,0 +1,3 @@
+# pi-m11（Phase 3，L2）：M11 离线无感降级（NWPathMonitor ≤5s）与管理员应急逃生通道
+^Sources/KeyBridgeShared/Network/
+^Tests/KeyBridgeSharedTests/Network/

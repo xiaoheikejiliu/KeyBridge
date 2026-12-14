@@ -1,7 +1,10 @@
 import os
 
 public enum KeyBridgeLog {
-    public enum Category: String, Sendable { case config, kerberos, directory, xpc, migration }
+    public enum Category: String, Sendable {
+        case config, kerberos, directory, xpc, migration
+        case agent, authPlugin, jit, sync, authDB, network, observability
+    }
     public enum Event: String, Sendable { case started, succeeded, failed, timedOut, updated }
 
     static func logger(_ category: Category) -> Logger {

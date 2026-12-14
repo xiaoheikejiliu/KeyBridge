@@ -1,0 +1,3 @@
+# pi-m08（Phase 2，L2）：M08 首次登录 JIT 本地建号与 AD 安全组权限映射
+^Sources/KeyBridgeShared/JIT/
+^Tests/KeyBridgeSharedTests/JIT/
