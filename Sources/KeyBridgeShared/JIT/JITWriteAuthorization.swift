@@ -7,8 +7,9 @@ import os
 public final class JITWriteAuthorization: Sendable {
     let plan: JITAccountPlan
     let guid = UUID()
-    var stagingPath: String { "/Users/.keybridge-" + guid.uuidString }
-    let publishedInode = OSAllocatedUnfairLock<ino_t?>(initialState: nil)
+    var stagingName: String { ".keybridge-" + guid.uuidString }
+    var stagingPath: String { "/Users/" + stagingName + "/home" }
+    let homeState = OSAllocatedUnfairLock(initialState: JITHome.State())
     private let issued = DispatchTime.now()
     private let claimed = OSAllocatedUnfairLock(initialState: false)
     private let simulation: Bool

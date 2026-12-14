@@ -22,7 +22,8 @@ public enum JITProvisionResult: Equatable, Sendable {
 protocol JITDirectory: Sendable {
     func preflight(_ auth: JITWriteAuthorization) throws
     func create(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws
-    func checkHome(_ auth: JITWriteAuthorization) throws
+    func prepareHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws
+    func captureHome(_ auth: JITWriteAuthorization) throws
     func setAdmin(_ enabled: Bool, auth: JITWriteAuthorization, until deadline: DispatchTime) throws
     func publishHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws
     func setPassword(_ value: CFString, auth: JITWriteAuthorization, until deadline: DispatchTime) throws
@@ -90,6 +91,7 @@ public struct JITProvisioner: Sendable {
 
     private func execute(_ auth: JITWriteAuthorization, _ pending: SecureBuffer, reply: JITWriteReply) {
         // 正向操作最多占用 7.5s；原生阻塞超时后禁止继续正向写入。
+        defer { auth.homeState.withLock { $0 = JITHome.State() } }
         let forward = reply.deadline - budget * 0.25
         var current = JITStep.preflight
         var undo = [JITStep]()
@@ -108,11 +110,14 @@ public struct JITProvisioner: Sendable {
                 try directory.create(auth, until: limit)
             }
             try step(.initializeHome) { limit in
-                try directory.checkHome(auth)
+                undo.append(.removeHome)
+                try directory.prepareHome(auth, until: limit)
                 try reply.check()
                 try authorize(until: limit)
-                undo.append(.removeHome)
-                try runner.run(.initializeHome, authorization: auth, until: limit)
+                // 非零退出也可能留有半成品；在检查取消和超时之前绑定目录身份。
+                let command = Result { try runner.run(.initializeHome, authorization: auth, until: limit) }
+                try directory.captureHome(auth)
+                try command.get()
             }
             if auth.plan.role == .admin {
                 try step(.addAdmin) { limit in

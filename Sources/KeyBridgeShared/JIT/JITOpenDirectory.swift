@@ -88,10 +88,14 @@ struct JITOpenDirectory: JITDirectory {
         return named
     }
 
-    func checkHome(_ auth: JITWriteAuthorization) throws {
+    func prepareHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
         try auth.requireSystemWrite()
         _ = try record(auth, home: auth.stagingPath)
-        try JITHome(auth).checkVacant()
+        try JITHome(auth).prepare(until: deadline)
+    }
+
+    func captureHome(_ auth: JITWriteAuthorization) throws {
+        try JITHome(auth).capture()
     }
 
     // 两端均为 /Local/Default 记录。record 校验本次 GeneratedUID、UID 和主短名，

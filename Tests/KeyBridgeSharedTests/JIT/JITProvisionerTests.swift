@@ -9,6 +9,7 @@ private final class Trace: Sendable {
     let failOnce: JITStep?
     let resume = DispatchSemaphore(value: 0)
     let cleanupLimits = OSAllocatedUnfairLock(initialState: [DispatchTime]())
+    let captured = OSAllocatedUnfairLock<UUID?>(initialState: nil)
     var steps: [JITStep] { events.withLock { $0 } }
 
     init(failures: Set<JITStep> = [], pause: JITStep? = nil, failOnce: JITStep? = nil) {
@@ -30,7 +31,8 @@ private struct MockOD: JITDirectory {
     let trace: Trace
     func preflight(_ auth: JITWriteAuthorization) throws { try trace.visit(.preflight) }
     func create(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws { try trace.visit(.createAccount) }
-    func checkHome(_ auth: JITWriteAuthorization) throws {}
+    func prepareHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws {}
+    func captureHome(_ auth: JITWriteAuthorization) throws { trace.captured.withLock { $0 = auth.guid } }
     func setAdmin(_ enabled: Bool, auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
         XCTAssertEqual(auth.plan.role, .admin)
         if !enabled { trace.cleanupLimits.withLock { $0.append(deadline) } }
@@ -42,6 +44,7 @@ private struct MockOD: JITDirectory {
         try trace.visit(.setPassword)
     }
     func removeHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
+        XCTAssertEqual(trace.captured.withLock { $0 }, auth.guid)
         trace.cleanupLimits.withLock { $0.append(deadline) }
         try trace.visit(.removeHome)
     }
