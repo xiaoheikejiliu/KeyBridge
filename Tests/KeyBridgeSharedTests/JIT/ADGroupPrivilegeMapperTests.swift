@@ -33,6 +33,32 @@ final class ADGroupPrivilegeMapperTests: XCTestCase {
         XCTAssertTrue(ADGroupPrivilegeMapper(blockedGroups: ["CN="]).isBlocked(username: "amy", memberOf: []))
     }
 
+    func testDirectAndConfiguredMappersEnforceSamePolicyLimits() {
+        for key: ConfigKey in [.blockedGroups, .deniedNames, .adminGroups] {
+            let token = key == .adminGroups ? group : "Reserved"
+            let invalid = key == .deniedNames ? "not/a/shortname" : "CN="
+            let cases: [([String], Bool)] = [([token, invalid], false), ([token, " "], false),
+                                             ([token, ""], false), ([token, "abc\n"], false),
+                                             (Array(repeating: token, count: 256), true),
+                                             (Array(repeating: token, count: 257), false)]
+            for (entries, valid) in cases {
+                let admins = key == .adminGroups ? entries : [group]
+                let blocked = key == .blockedGroups ? entries : []
+                let denied = key == .deniedNames ? entries : []
+                let direct = ADGroupPrivilegeMapper(adminGroups: admins, blockedGroups: blocked, deniedNames: denied)
+                let (config, issues) = KeyBridgeConfig.parse(["allowJITAdminElevation": true, "adminGroups": admins,
+                                                             "blockedGroups": blocked, "deniedNames": denied])
+                XCTAssertEqual(issues.map(\.key), valid ? [] : [key])
+                for mapper in [direct, config.makeJITPrivilegeMapper()] {
+                    XCTAssertEqual(mapper.role(memberOf: [group]), valid ? .admin : .standard)
+                    XCTAssertEqual(mapper.isBlocked(username: "worker", memberOf: [group]), !valid && key != .adminGroups)
+                    if key == .deniedNames { XCTAssertTrue(mapper.isBlocked(username: "reserved", memberOf: [])) }
+                    if key == .blockedGroups { XCTAssertTrue(mapper.isBlocked(username: "worker", memberOf: ["CN=Reserved"])) }
+                }
+            }
+        }
+    }
+
     func testShortNames() {
         for bad in ["", "Root", "admin", "Shared", "daemon", "Guest", "nobody", "_www", "..", "a..b", "a/b",
                     "a.", "-x", "a\0", "a b", "a@corp", "K", String(repeating: "a", count: 65)] {

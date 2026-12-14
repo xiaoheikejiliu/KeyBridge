@@ -8,10 +8,31 @@ public struct ADGroupPrivilegeMapper: Sendable {
     private let blocked: Set<Group>?
     private let deniedNames: Set<String>
 
+    public static let denyAll = Self(admins: nil, blocked: nil, deniedNames: [])
+
+    private init(admins: Set<Group>?, blocked: Set<Group>?, deniedNames: Set<String>) {
+        self.admins = admins
+        self.blocked = blocked
+        self.deniedNames = deniedNames
+    }
+
     public init(adminGroups: [String] = [], blockedGroups: [String] = [], deniedNames: [String] = []) {
-        admins = Group.parse(adminGroups, policy: true)
-        blocked = Group.parse(blockedGroups, policy: true)
-        self.deniedNames = Set(deniedNames.map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
+        guard Self.validDeniedNames(deniedNames), let blocked = Group.parse(blockedGroups, policy: true) else {
+            self = .denyAll
+            return
+        }
+        self.init(admins: Group.parse(adminGroups, policy: true), blocked: blocked,
+                  deniedNames: Set(deniedNames.map { $0.lowercased() }))
+    }
+
+    static func validGroups(_ names: [String]) -> Bool { Group.parse(names, policy: true) != nil }
+
+    static func validDeniedNames(_ names: [String]) -> Bool {
+        names.count <= ManagedPolicyLimits.maxEntries && names.allSatisfy { name in
+            do { try LocalAccountPolicy.validate(username: name); return true }
+            catch KeyBridgeXPCError.accountNotAllowed { return true } // 保留短名也可显式拒绝
+            catch { return false }
+        }
     }
 
     public static func isValidShortName(_ name: String) -> Bool {
@@ -43,6 +64,7 @@ private struct Group: Hashable, Sendable {
     let parts: [Component]
 
     static func parse(_ values: [String], policy: Bool) -> Set<Group>? {
+        guard !policy || values.count <= ManagedPolicyLimits.maxEntries else { return nil }
         var groups = Set<Group>()
         for value in values {
             guard let parts = components(value, policy: policy), let first = parts.first, first.key == "cn" else { return nil }

@@ -1,5 +1,9 @@
 import Foundation
 
+enum ManagedPolicyLimits {
+    static let maxEntries = 256
+}
+
 public enum ConfigKey: String, CaseIterable, Sendable {
     case adDomain, kerberosRealm, kdcOverrides, ldapsHost, ldapsPort
     case passwordExpiryWarningDays, ticketRenewThreshold, networkTimeout, allowManualSync
@@ -52,8 +56,7 @@ public struct KeyBridgeConfig: Equatable, Sendable {
     public init() {}
 
     public func makeJITPrivilegeMapper() -> ADGroupPrivilegeMapper {
-        // mapper 对不可解析的阻断组拒绝所有建号；空数组则表示不限制。
-        if invalidJITRestrictions { return .init(blockedGroups: [""]) }
+        if invalidJITRestrictions { return .denyAll }
         return .init(adminGroups: allowJITAdminElevation ? adminGroups : [],
                      blockedGroups: blockedGroups, deniedNames: deniedNames)
     }
@@ -65,10 +68,16 @@ public struct KeyBridgeConfig: Equatable, Sendable {
     }
 
     public static func parse(_ values: [String: Any]) -> (config: Self, issues: [ConfigIssue]) {
+        parse(values, failedKeys: [])
+    }
+
+    static func parse(_ values: [String: Any], failedKeys: Set<ConfigKey>) -> (config: Self, issues: [ConfigIssue]) {
         var config = Self()
-        var issues: [ConfigIssue] = []
+        var issues = ConfigKey.allCases.filter(failedKeys.contains).map {
+            ConfigIssue(key: $0, reason: "无法可靠读取强制策略")
+        }
         func field<T>(_ key: ConfigKey, _ rule: String, _ parse: (Any) -> T?) -> T? {
-            guard let raw = values[key.rawValue] else { return nil }
+            guard !failedKeys.contains(key), let raw = values[key.rawValue] else { return nil }
             guard let value = parse(raw) else {
                 issues.append(.init(key: key, reason: rule))
                 return nil
@@ -115,17 +124,15 @@ public struct KeyBridgeConfig: Equatable, Sendable {
 
         func list(_ key: ConfigKey, rule: String, validate: ([String]) -> Bool) -> [String] {
             field(key, rule) { raw in
-                guard let items = raw as? [Any], items.count <= 256,
+                guard let items = raw as? [Any], items.count <= ManagedPolicyLimits.maxEntries,
                       let names = items as? [String], validate(names) else { return nil }
                 return names
             } ?? []
         }
         let groupRule = "须为至多 256 个有效组名或组 DN 的数组"
-        config.adminGroups = list(.adminGroups, rule: groupRule, validate: validGroups)
-        config.blockedGroups = list(.blockedGroups, rule: groupRule, validate: validGroups)
-        config.deniedNames = list(.deniedNames, rule: "须为至多 256 个有效本地短名的数组") { names in
-            names.allSatisfy(validDeniedName)
-        }
+        config.adminGroups = list(.adminGroups, rule: groupRule, validate: ADGroupPrivilegeMapper.validGroups)
+        config.blockedGroups = list(.blockedGroups, rule: groupRule, validate: ADGroupPrivilegeMapper.validGroups)
+        config.deniedNames = list(.deniedNames, rule: "须为至多 256 个有效本地短名的数组", validate: ADGroupPrivilegeMapper.validDeniedNames)
         config.emergencyEscapeAccounts = list(.emergencyEscapeAccounts, rule: "须为至多 256 个有效逃生账号标识的数组") {
             (try? EmergencyEscapePolicy(enabled: false, adminAccounts: $0)) != nil
         }
@@ -138,19 +145,15 @@ public struct KeyBridgeConfig: Equatable, Sendable {
         config.invalidEscapePolicy = issues.contains {
             $0.key == .emergencyEscapeEnabled || $0.key == .emergencyEscapeAccounts || $0.key == .emergencyEscapeTrigger
         }
+        if !failedKeys.isEmpty {
+            // 策略快照不完整：即使其它强制键读取成功，也不能据此授权。
+            config.invalidJITRestrictions = true
+            config.invalidEscapePolicy = true
+            config.allowJITAdminElevation = false
+            config.authDBRepairEnabled = false
+        }
         if config.invalidEscapePolicy { config.emergencyEscapeEnabled = false }
         return (config, issues)
-    }
-
-    private static func validGroups(_ names: [String]) -> Bool {
-        // 无组成员不会匹配任何有效的阻断组；仅语法错误（含空名、超长 DN）才会阻断。
-        !ADGroupPrivilegeMapper(blockedGroups: names).isBlocked(username: "", memberOf: [])
-    }
-
-    private static func validDeniedName(_ name: String) -> Bool {
-        do { try LocalAccountPolicy.validate(username: name); return true }
-        catch KeyBridgeXPCError.accountNotAllowed { return true } // 保留短名也可显式拒绝
-        catch { return false }
     }
 
     private static func number(_ value: Any) -> Double? {

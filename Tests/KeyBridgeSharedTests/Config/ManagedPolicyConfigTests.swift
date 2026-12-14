@@ -15,6 +15,78 @@ final class ManagedPolicyConfigTests: XCTestCase {
         "emergencyEscapeAccounts": ["_Recovery"], "emergencyEscapeTrigger": "Desk-1",
     ] }
 
+    private func assertReadFailure(_ snapshot: ConfigSnapshot, keys: Set<ConfigKey>,
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(snapshot.issues, ConfigKey.allCases.filter(keys.contains).map {
+            .init(key: $0, reason: "无法可靠读取强制策略")
+        }, file: file, line: line)
+        let config = snapshot.config
+        XCTAssertFalse(config.allowJITAdminElevation, file: file, line: line)
+        XCTAssertFalse(config.authDBRepairEnabled, file: file, line: line)
+        XCTAssertNil(config.makeEmergencyEscapePolicy(), file: file, line: line)
+        let mapper = config.makeJITPrivilegeMapper()
+        XCTAssertEqual(mapper.role(memberOf: [adminDN]), .standard, file: file, line: line)
+        XCTAssertTrue(mapper.isBlocked(username: "worker", memberOf: [adminDN]), file: file, line: line)
+    }
+
+    @MainActor func testSynchronizationFailureRevokesPolicyUntilSuccessfulReload() {
+        var synchronized = true
+        let values = policy
+        let reader = SystemPreferencesReader(synchronize: { synchronized }, isForced: { values[$0.rawValue] != nil },
+                                             copyValue: { values[$0.rawValue] })
+        let store = ConfigStore(source: reader)
+        let good = store.current
+        XCTAssertTrue(good.config.authDBRepairEnabled)
+        synchronized = false
+        store.reload()
+        assertReadFailure(store.current, keys: Set(values.keys.compactMap(ConfigKey.init(rawValue:))))
+        synchronized = true
+        store.reload()
+        XCTAssertEqual(store.current, good)
+    }
+
+    @MainActor func testPartialForcedReadFailureRevokesAllSecurityPolicies() {
+        let values = policy
+        for key in ConfigKey.allCases where values[key.rawValue] != nil {
+            let reader = SystemPreferencesReader(synchronize: { true }, isForced: { values[$0.rawValue] != nil },
+                                                 copyValue: { $0 == key ? nil : values[$0.rawValue] })
+            assertReadFailure(ConfigStore(source: reader).current, keys: [key])
+        }
+    }
+
+    @MainActor func testForcedStateChangeAcrossCopyFailsClosedInBothDirections() {
+        let values = policy
+        for initiallyForced in [true, false] {
+            var forced = initiallyForced
+            let reader = SystemPreferencesReader(synchronize: { true }, isForced: {
+                $0 == .emergencyEscapeTrigger ? forced : values[$0.rawValue] != nil
+            }, copyValue: { key in
+                if key == .emergencyEscapeTrigger { forced.toggle() }
+                return values[key.rawValue]
+            })
+            assertReadFailure(ConfigStore(source: reader, managedOnly: false).current, keys: [.emergencyEscapeTrigger])
+        }
+    }
+
+    func testEscapeAccountLimitAgreesAcrossEntryPointsBeforeDeduplication() throws {
+        for count in [256, 257] {
+            let accounts = Array(repeating: "Recovery", count: count)
+            let values: [String: Any] = ["emergencyEscapeEnabled": true, "emergencyEscapeAccounts": accounts]
+            let (config, issues) = KeyBridgeConfig.parse(values)
+            if count == 256 {
+                let expected = try EmergencyEscapePolicy(enabled: true, adminAccounts: accounts)
+                XCTAssertTrue(issues.isEmpty)
+                XCTAssertEqual(config.makeEmergencyEscapePolicy(), expected)
+                XCTAssertEqual(try EmergencyEscapePolicy.parseManaged(values), expected)
+            } else {
+                XCTAssertThrowsError(try EmergencyEscapePolicy(enabled: true, adminAccounts: accounts))
+                XCTAssertThrowsError(try EmergencyEscapePolicy.parseManaged(values))
+                XCTAssertEqual(issues.map(\.key), [.emergencyEscapeAccounts])
+                XCTAssertNil(config.makeEmergencyEscapePolicy())
+            }
+        }
+    }
+
     func testAbsentPolicyDefaults() {
         let (config, issues) = KeyBridgeConfig.parse([:])
         XCTAssertTrue(issues.isEmpty)

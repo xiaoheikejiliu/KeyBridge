@@ -5,9 +5,13 @@ public struct PreferenceValues {
     public var values: [String: Any]
     public var forcedKeys: Set<ConfigKey>
 
-    public init(values: [String: Any], forcedKeys: Set<ConfigKey> = []) {
+    /// 无法可靠判定的受管策略键；不同于未下发。
+    public var failedKeys: Set<ConfigKey>
+
+    public init(values: [String: Any], forcedKeys: Set<ConfigKey> = [], failedKeys: Set<ConfigKey> = []) {
         self.values = values
         self.forcedKeys = forcedKeys
+        self.failedKeys = failedKeys
     }
 }
 
@@ -16,18 +20,38 @@ public protocol PreferencesReading {
 }
 
 public struct SystemPreferencesReader: PreferencesReading {
-    public init() {}
+    private let synchronize: () -> Bool
+    private let isForced: (ConfigKey) -> Bool
+    private let copyValue: (ConfigKey) -> Any?
+
+    public init() {
+        let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
+        self.init(synchronize: { CFPreferencesAppSynchronize(domain) },
+                  isForced: { CFPreferencesAppValueIsForced($0.rawValue as CFString, domain) },
+                  copyValue: { CFPreferencesCopyAppValue($0.rawValue as CFString, domain) })
+    }
+
+    init(synchronize: @escaping () -> Bool, isForced: @escaping (ConfigKey) -> Bool,
+         copyValue: @escaping (ConfigKey) -> Any?) {
+        self.synchronize = synchronize
+        self.isForced = isForced
+        self.copyValue = copyValue
+    }
 
     public func read() -> PreferenceValues {
-        let domain = KeyBridgeIdentifiers.preferencesDomain as CFString
-        CFPreferencesAppSynchronize(domain)
+        guard synchronize() else {
+            return .init(values: [:], failedKeys: Set(ConfigKey.allCases.filter(\.requiresManagement)))
+        }
         var result = PreferenceValues(values: [:])
         for key in ConfigKey.allCases {
-            let name = key.rawValue as CFString
-            if let value = CFPreferencesCopyAppValue(name, domain) {
-                result.values[key.rawValue] = value
-                if CFPreferencesAppValueIsForced(name, domain) { result.forcedKeys.insert(key) }
+            let forced = isForced(key)
+            let value = copyValue(key)
+            guard forced == isForced(key), !forced || value != nil else {
+                if key.requiresManagement { result.failedKeys.insert(key) }
+                continue
             }
+            if forced { result.forcedKeys.insert(key) }
+            if forced || !key.requiresManagement { result.values[key.rawValue] = value }
         }
         return result
     }
@@ -91,7 +115,8 @@ public final class ConfigStore {
             guard let key = ConfigKey(rawValue: name) else { return false }
             return raw.forcedKeys.contains(key) || (!managedOnly && !key.requiresManagement)
         }
-        let parsed = KeyBridgeConfig.parse(values)
+        let missing = raw.forcedKeys.filter { $0.requiresManagement && raw.values[$0.rawValue] == nil }
+        let parsed = KeyBridgeConfig.parse(values, failedKeys: raw.failedKeys.union(missing))
         return .init(config: parsed.config, forcedKeys: raw.forcedKeys, issues: parsed.issues)
     }
 
