@@ -7,27 +7,27 @@
   <key>PayloadIdentifier</key><string>com.keybridge.example</string>
   <key>PayloadUUID</key><string>B0DFB565-4623-43CD-9229-C16190B4A627</string>
   <key>PayloadDisplayName</key><string>KeyBridge 客户端策略示例</string>
-  <key>PayloadDescription</key><string>以设备级 MDM 下发；未配置目录时保持停用，默认不提升本地权限。</string>
+  <key>PayloadDescription</key><string>设备级 MDM 模板；下发前替换保留的示例域名，默认不提升本地权限。</string>
   <key>PayloadContent</key><array><dict>
     <key>PayloadType</key><string>com.apple.ManagedClient.preferences</string>
     <key>PayloadVersion</key><integer>1</integer>
     <key>PayloadIdentifier</key><string>com.keybridge.example.preferences</string>
     <key>PayloadUUID</key><string>B2155EAF-3620-4842-8CB7-3C490CDA2A65</string>
     <key>PayloadContent</key><dict><key>com.keybridge.client</key><dict>
-      <key>Forced</key><array><dict><key>mcx_preference_settings</key><dict>
-        <!-- M02：改为实际的 DNS 名后取消注释。缺省时不启用对应目录服务；
-             kerberosRealm 缺省时使用 adDomain 的大写形式。不要下发凭据。
+      <key>Forced</key><array>
+      <!-- 通用设置：与 KeyBridgeConfig.ConfigKey 一一对应。 -->
+      <dict><key>mcx_preference_settings</key><dict>
+        <!-- M02：下发前替换 .test 保留域名。缺省时不启用对应目录服务；
+             kerberosRealm 缺省时使用 adDomain 的大写形式。不要下发凭据。 -->
         <key>adDomain</key><string>ad.example.test</string>
         <key>kerberosRealm</key><string>AD.EXAMPLE.TEST</string>
-        -->
         <!-- M03：空数组使用系统发现。非空时须另行部署与 KerberosConfigRenderer 输出一致的 Realm 配置；
              端点支持 host、host:port、[IPv6]:port。比较无序集合，DNS 尾点须一致。
              显式改密、主 KDC 和管理服务路由均须落在固定主机集合内；无效的固定路由不会回退 DNS。
              示例端点：kdc1.ad.example.test:88。 -->
         <key>kdcOverrides</key><array/>
-        <!-- M04：仅用校验企业 CA 和主机名的 LDAPS，禁止明文。不配置主机时不发起 LDAPS 查询。
+        <!-- M04：仅用校验企业 CA 和主机名的 LDAPS，禁止明文。不配置主机时不发起 LDAPS 查询。 -->
         <key>ldapsHost</key><string>dc1.ad.example.test</string>
-        -->
         <key>ldapsPort</key><integer>636</integer>
         <!-- 密码到期提醒：非空整数数组，单位天（1 至 365）。 -->
         <key>passwordExpiryWarningDays</key><array><integer>14</integer><integer>7</integer><integer>3</integer></array>
@@ -35,7 +35,9 @@
         <key>ticketRenewThreshold</key><integer>1800</integer>
         <key>networkTimeout</key><integer>5</integer>
         <key>allowManualSync</key><false/>
-
+      </dict></dict>
+      <!-- 守护进程与认证路由的附加策略：不属于通用解析器，但在同一偏好域强制下发。 -->
+      <dict><key>mcx_preference_settings</key><dict>
         <!-- M08：与 ADGroupPrivilegeMapper 参数对应的预留键；当前版本尚未从 MDM 接线。
              空管理员组仅创建标准用户。接线后，如需提权请使用专用安全组的完整 DN，
              避免同名 CN 误匹配；blockedGroups 拒绝建号，deniedNames 为拒绝的本地短名。 -->

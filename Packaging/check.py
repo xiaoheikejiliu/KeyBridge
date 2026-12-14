@@ -24,6 +24,15 @@ def check_static():
     for shell in sorted([*PACK.glob('*.sh'), *(PACK / 'scripts').iterdir()]):
         run('/bin/bash', '-n', shell)
     print('PASS: bash -n（逐个文件）')
+    client = plistlib.loads((ROOT / 'Profiles/com.keybridge.client.example.mobileconfig').read_bytes())
+    groups = client['PayloadContent'][0]['PayloadContent']['com.keybridge.client']['Forced']
+    common, security = (group['mcx_preference_settings'] for group in groups)
+    assert common['ldapsPort'] == 636 and common['allowManualSync'] is False
+    assert common['passwordExpiryWarningDays'] == [14, 7, 3] and common['kdcOverrides'] == []
+    assert not common.keys() & security.keys()
+    assert security == dict(adminGroups=[], blockedGroups=[], deniedNames=[], authDBRepairEnabled=False,
+                            emergencyEscapeEnabled=False, emergencyEscapeAccounts=[])
+    print('PASS: 通用与扩展 MDM 策略组、最小权限默认值')
     deployment = plistlib.loads((ROOT / 'Profiles/com.keybridge.pppc.example.mobileconfig').read_bytes())
     pppc, services = deployment['PayloadContent']
     assert {item['Identifier'] for item in pppc['Services']['SystemPolicyAllFiles']} == {
