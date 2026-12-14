@@ -5,8 +5,8 @@ import Darwin
 struct KDCEndpoint {
     let host: String
     let port: UInt16
+    var address: String { host.contains(":") ? "[\(host)]" : host }
     var normalized: String {
-        let address = host.contains(":") ? "[\(host)]" : host
         return port == 88 ? address : "\(address):\(port)"
     }
 
@@ -22,7 +22,8 @@ struct KDCEndpoint {
         } else {
             let end = text.firstIndex(of: ":") ?? text.endIndex
             guard let dns = DNSName.normalized(String(text[..<end])) else { return nil }
-            host = dns
+            // DNSName 校验标签；固定路由必须保留绝对名的根标签，不能与搜索域名称混用。
+            host = text[..<end].hasSuffix(".") ? dns + "." : dns
             suffix = text[end...]
         }
         if suffix.isEmpty { port = 88 } else {

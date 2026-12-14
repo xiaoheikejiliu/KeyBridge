@@ -4,6 +4,7 @@ import Foundation
 public enum KerberosError: Error, Equatable, Sendable {
     case invalidPrincipal, invalidPassword, invalidThreshold, notConfigured, invalidKDCOverrides
     case kdcRouteMismatch(expected: [String], actual: [String])
+    case auxiliaryRouteMismatch(service: String, expectedHosts: [String], actualHosts: [String])
     /// 配置不可读或存在不能安全解释的语法，实际路由未知（不同于空集合）。
     case unverifiableKDCRoute(expected: [String])
     case incorrectPassword, passwordExpired, ticketExpired, noTicket, kdcUnreachable, malformedSRV
