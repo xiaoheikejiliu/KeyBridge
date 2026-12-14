@@ -1,9 +1,9 @@
-import Foundation
 import KeyBridgeShared
-import Security
 
-/// M07 Authorization Plugin 占位入口，将在 kb/m07 分支完整实现 `AuthorizationPluginCreate`。
 @_cdecl("KeyBridgeAuthPluginVersion")
-public func keyBridgeAuthPluginVersion() -> Int32 {
-    1
+public func keyBridgeAuthPluginVersion() -> Int32 { 1 }
+
+@_cdecl("KeyBridgeMatchesMechanism")
+func matchesMechanism(_ identifier: UnsafePointer<CChar>) -> Int32 {
+    String(validatingCString: identifier) == LoginMechanism.identifier ? 1 : 0
 }
