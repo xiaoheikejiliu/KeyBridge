@@ -50,18 +50,12 @@
       <key>PayloadIdentifier</key><string>com.keybridge.example.deployment.background</string>
       <key>PayloadUUID</key><string>66E42D19-D5FF-44AA-9ABD-8D83BA68D222</string>
       <key>PayloadDisplayName</key><string>KeyBridge 后台服务 (macOS 13+)</string>
-      <!-- 精确匹配 launchd 标签且限定 TeamID；不放行该团队的其他后台服务。 -->
+      <!-- 使用单条 TeamIdentifier 规则；作用于该团队签名的后台项，不限于 KeyBridge 标签。 -->
       <key>Rules</key>
       <array>
         <dict>
-          <key>RuleType</key><string>Label</string>
-          <key>RuleValue</key><string>com.keybridge.agent</string>
-          <key>TeamIdentifier</key><string>HX9QCZ9RCK</string>
-        </dict>
-        <dict>
-          <key>RuleType</key><string>Label</string>
-          <key>RuleValue</key><string>com.keybridge.daemon</string>
-          <key>TeamIdentifier</key><string>HX9QCZ9RCK</string>
+          <key>RuleType</key><string>TeamIdentifier</string>
+          <key>RuleValue</key><string>HX9QCZ9RCK</string>
         </dict>
       </array>
     </dict>
