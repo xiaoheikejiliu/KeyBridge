@@ -24,7 +24,40 @@ private actor ScriptedDirectory: LDAPClient {
     }
 }
 
+private actor InFlightDirectory: LDAPClient {
+    let started = XCTestExpectation(description: "已进入首次目录查询")
+    private var calls = 0
+
+    func fetchPasswordAttributes(for username: String) async throws -> ADPasswordAttributes {
+        calls += 1
+        if calls == 1 {
+            started.fulfill()
+            try await Task.sleep(for: .seconds(3))
+            XCTFail("在途查询未收到取消")
+        }
+        return .init(userAccountControl: 0x10000)
+    }
+}
+
 final class PasswordExpiryMonitorTests: XCTestCase {
+    func testTaskCancellationDuringFetchAllowsResubscription() async {
+        let client = InFlightDirectory()
+        let monitor = PasswordExpiryMonitor(username: "fixture", config: .init(), client: client, clock: MonitorClock())
+        let task = Task {
+            var iterator = monitor.updates().makeAsyncIterator()
+            return await iterator.next()
+        }
+        await fulfillment(of: [client.started], timeout: 1)
+        task.cancel()
+        let cancelled = await task.value
+        let current = await monitor.current
+        XCTAssertNil(cancelled)
+        XCTAssertNil(current)
+        var iterator = monitor.updates().makeAsyncIterator()
+        let resumed = await iterator.next()
+        XCTAssertEqual(resumed?.status, .neverExpires)
+    }
+
     func testSubscriptionFailureRecoveryAndReminderDeduplication() async {
         let clock = MonitorClock()
         let expiry = clock.now().addingTimeInterval(5 * 86_400)
