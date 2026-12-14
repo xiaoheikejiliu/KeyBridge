@@ -69,19 +69,30 @@ struct SystemProbe: MigrationProbe {
         }
     }
 
-    private func primary(_ gid: UInt32, fields: Attributes) throws -> Bool {
+    private func groups(_ gid: UInt32, admin: Record, fields: Attributes) throws -> GroupEvidence {
         let staff = try Record(runner.checked(.staff).stdout)
-        guard try staff.one("PrimaryGroupID") == "20", try staff.list("RecordName")?.first == "staff" else {
+        let keys = [kODAttributeTypePrimaryGroupID, kODAttributeTypeGUID]
+        var local = [UInt32: UUID]()
+        for group in try records(kODRecordTypeGroups, keys: keys) {
+            let detail = try group.recordDetails(forAttributes: keys)
+            guard let ids = detail[keys[0]] as? [String], ids.count == 1, let number = UInt32(ids[0]),
+                  [20, 80, gid].contains(number) else { continue }
+            guard local[number] == nil, let guids = detail[keys[1]] as? [String], guids.count == 1,
+                  let uuid = UUID(uuidString: guids[0]) else { throw Block.primaryGroup }
+            local[number] = uuid
+        }
+        guard try staff.one("PrimaryGroupID") == "20", try staff.list("RecordName")?.first == "staff",
+              let staffID = local[20], let adminID = local[80],
+              try UUID(uuidString: staff.one("GeneratedUID")) == staffID,
+              try UUID(uuidString: admin.one("GeneratedUID")) == adminID else { throw Block.primaryGroup }
+        let sid = try fields.strings(.groupSID)
+        if local[gid] == nil {
+            guard gid > 500, sid.count == 1, sid[0].hasPrefix("S-1-5-21-") else { throw Block.primaryGroup }
+        } else if gid != 20 && !sid.isEmpty {
+            // A matching number alone cannot disambiguate an AD/local collision.
             throw Block.primaryGroup
         }
-        let groups = try records(kODRecordTypeGroups, keys: [kODAttributeTypePrimaryGroupID, kODAttributeTypeRecordName])
-        let matches = try groups.filter {
-            try ($0.values(forAttribute: kODAttributeTypePrimaryGroupID) as? [String])?.contains(String(gid)) == true
-        }
-        if matches.count == 1 { return true }
-        guard matches.isEmpty, gid > 500, try fields.strings(.groupSID).count == 1,
-              try fields.strings(.groupSID)[0].hasPrefix("S-1-5-21-") else { throw Block.primaryGroup }
-        return false
+        return GroupEvidence(staff: staffID, admin: adminID, primary: local[gid])
     }
 
     private func home(_ id: Identity) throws -> Home {
@@ -125,11 +136,10 @@ struct SystemProbe: MigrationProbe {
         guard ["user is a member of the group", "user is not a member of the group"].contains(membership) else { throw Block.admin }
         var console: uid_t = 0
         guard SCDynamicStoreCopyConsoleUser(nil, &console, nil) != nil else { throw Block.guiSession }
-        let evidence = try Evidence(home: home(id), shadowDigest: digest,
+        let evidence = try Evidence(groups: groups(gid, admin: admin, fields: fields), home: home(id), shadowDigest: digest,
                                     token: SecurityInspector.token(runner.read(.token(user)), user: user),
                                     volume: SecurityInspector.volume(runner, id: id),
                                     effectiveAdmin: membership == "user is a member of the group",
-                                    localPrimary: primary(gid, fields: fields),
                                     gui: SecurityInspector.session(runner.read(.gui(id.uid)), uid: id.uid, console: console),
                                     otherDependentAccount: others)
         let members = try AdminMembers(names: admin.list("GroupMembership"), ids: admin.list("GroupMembers"))

@@ -13,6 +13,8 @@ private final class Machine: MigrationTransaction, MigrationProbe {
     var unbindFails = false
     var loseToken = false
     var undoFails = false
+    var concurrentEdit = false
+    var failedPhase: Phase?
 
     init(_ plan: Plan) {
         self.plan = plan
@@ -37,6 +39,8 @@ private final class Machine: MigrationTransaction, MigrationProbe {
     func save(_ point: Checkpoint) throws {
         journal = point
         events.append(point.phase.rawValue)
+        if concurrentEdit && point.pending == 1 { current = plan.states[1] }
+        if failedPhase == point.phase { throw MigrationFailure.storage }
     }
     func load() throws -> (Plan, Checkpoint) { (plan, try XCTUnwrap(journal)) }
     func change(_ step: Change, from: UserRecordSnapshot, to: UserRecordSnapshot, undo: Bool) throws {
@@ -128,6 +132,20 @@ final class MigrationExecutionTests: XCTestCase {
         XCTAssertTrue(drift.events.isEmpty)
     }
 
+    func testConcurrentEditAndBoundarySyncFailure() throws {
+        let plan = try Fixture.plan()
+        let external = Machine(plan)
+        external.concurrentEdit = true
+        XCTAssertEqual(evaluate(external).exitCode, 14)
+        XCTAssertFalse(external.events.contains { $0.hasPrefix("undo:") || $0.hasPrefix("write:") })
+        let interrupted = Machine(plan)
+        interrupted.failedPhase = .unbindIntent
+        XCTAssertEqual(evaluate(interrupted).exitCode, 14)
+        XCTAssertEqual(interrupted.current, plan.converted)
+        XCTAssertEqual(try MigrationExecutor(transaction: interrupted).resume(), .manualIntervention)
+        XCTAssertFalse(interrupted.events.contains("unbind"))
+    }
+
     func testUnbindBoundaryTimeoutAndPostconditionFailure() throws {
         for timeout in [true, false] {
             let machine = Machine(try Fixture.plan())
@@ -213,6 +231,8 @@ final class MigrationExecutionTests: XCTestCase {
         XCTAssertFalse(approval.matches(host: "other", build: "fixture", now: Date()))
         XCTAssertFalse(approval.matches(host: "mac", build: "other", now: Date()))
         XCTAssertFalse(approval.matches(host: "mac", build: "fixture", now: .distantFuture))
+        XCTAssertFalse(MigrationCommand.remove(Fixture.user, .authority).valid)
+        XCTAssertFalse(MigrationCommand.token("-invalid").valid)
         XCTAssertEqual(MigrationCommand.unbind.argv, ["/usr/sbin/dsconfigad", "-force", "-remove"])
         for command in [MigrationCommand.unbind, .primary(Fixture.user, from: 600), .remove(Fixture.user, .node),
                         .setAdmin(Fixture.user, add: true), .setAdmin(Fixture.user, add: false)] {

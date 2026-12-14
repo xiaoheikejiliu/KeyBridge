@@ -31,10 +31,12 @@ struct MigrationExecutor {
         var point = Checkpoint()
         do {
             for (index, step) in plan.steps.enumerated() {
-                point.pending = index + 1
-                try transaction.save(point)
                 let before = plan.states[index], after = plan.states[index + 1]
+                try transaction.save(Checkpoint(confirmed: index, pending: index + 1))
+                // Until we actually attempt the write, even a concurrent edit
+                // identical to our desired result must not be undone by us.
                 guard try transaction.sample(before.id.user) == before else { throw Block.drift }
+                point.pending = index + 1
                 try transaction.change(step, from: before, to: after, undo: false)
                 guard try transaction.sample(after.id.user) == after else { throw Block.drift }
                 point.confirmed += 1

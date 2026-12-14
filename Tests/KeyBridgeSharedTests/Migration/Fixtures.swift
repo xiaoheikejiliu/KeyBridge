@@ -10,6 +10,8 @@ enum Fixture {
     Active Directory Forest          = lab.example
     Active Directory Domain          = lab.example
     Computer Account                 = fixture-mac$
+    Advanced Options - User Experience
+        Create mobile account at login = Enabled
     """
     static let kerberos = ";Kerberosv5;;fixtureuser@LAB.EXAMPLE;LAB.EXAMPLE;"
     static let local = ";Kerberosv5;;fixtureuser@LKDC:SHA1.1234;LKDC:SHA1.1234;"
@@ -48,8 +50,10 @@ enum Fixture {
     static func snapshot(admin: Bool = false, switchGroup: Bool = false) throws -> UserRecordSnapshot {
         let record = try Record(plist(entries))
         let home = Home(device: 1, inode: 2, owner: 701, group: 20, mode: 0o700, acl: Data())
-        let evidence = try Evidence(home: home, shadowDigest: record.shadow()!, token: true, volume: .member,
-                                    effectiveAdmin: admin, localPrimary: !switchGroup, gui: false, otherDependentAccount: false)
+        let staffID = UUID()
+        let groups = GroupEvidence(staff: staffID, admin: UUID(), primary: switchGroup ? nil : staffID)
+        let evidence = try Evidence(groups: groups, home: home, shadowDigest: record.shadow()!, token: true, volume: .member,
+                                    effectiveAdmin: admin, gui: false, otherDependentAccount: false)
         var attributes = try record.projection()
         if switchGroup {
             attributes[.group] = [.string("600")]

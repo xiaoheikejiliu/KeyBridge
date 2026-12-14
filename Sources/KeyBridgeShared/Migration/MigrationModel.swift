@@ -101,13 +101,20 @@ enum Volume: String, Codable { case off, member, nonMember }
 
 // Digests are preservation witnesses, not authentication material. They
 // never appear in the report; only the journal needs them for crash recovery.
+struct GroupEvidence: Codable, Equatable {
+    let staff: UUID
+    let admin: UUID
+    var primary: UUID?
+}
+
 struct Evidence: Codable, Equatable {
+    var groups: GroupEvidence
     var home: Home
     var shadowDigest: Data
     var token: Bool
     var volume: Volume
     var effectiveAdmin: Bool
-    var localPrimary: Bool
+    var localPrimary: Bool { groups.primary != nil }
     var gui: Bool
     var otherDependentAccount: Bool
 }

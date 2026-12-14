@@ -10,8 +10,12 @@ enum MobileAccountDetector {
         guard cached.count == 1, case .bound(let ad) = binding,
               let nodes = try? fields.strings(.node), nodes.count == 1 else { return .ambiguous }
         let path = nodes[0].components(separatedBy: "/")
-        guard path.count == 4, path[0].isEmpty, path[1] == "Active Directory",
-              path[2].lowercased() == ad.domain || path[3].lowercased() == ad.domain else { return .ambiguous }
+        guard path.count == 4, path[0].isEmpty, path[1] == "Active Directory", !path[2].isEmpty,
+              path[3].lowercased() == ad.domain || (path[2].lowercased() == ad.domain && path[3] == "All Domains") else {
+            return .ambiguous
+        }
+        let source = String(cached[0].dropFirst(";LocalCachedUser;".count))
+        guard source.isEmpty || source == nodes[0] else { return .ambiguous }
         return .mobile
     }
 }
@@ -60,7 +64,7 @@ enum MigrationPlanner {
             // Approval must also attest a recursive permissions audit. Never
             // attempt to repair ownership or traverse user-controlled links.
             guard e.home.group == 20, e.home.acl.isEmpty else { throw Block.home }
-            current.evidence.localPrimary = true
+            current.evidence.groups.primary = e.groups.staff
             current.attributes[.group] = [.string("20")]
             record(.set(.group))
         }
@@ -102,7 +106,9 @@ enum MigrationPlanner {
                     guard entry.name.lowercased() == user, original.contains(value) else { throw Block.authority }
                     continue
                 }
-                guard entry.realm.hasPrefix("lkdc:sha1."), entry.realm.count > 10 else { throw Block.authority }
+                guard entry.realm.range(of: #"\Alkdc:sha1\.[0-9a-f]+\z"#, options: .regularExpression) != nil else {
+                    throw Block.authority
+                }
             case "ShadowHash": hashes += 1
             case "SecureToken": tokens += 1
             default: throw Block.authority

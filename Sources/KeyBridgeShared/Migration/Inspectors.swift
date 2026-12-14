@@ -10,7 +10,9 @@ enum BindingInspector {
         if text.isEmpty { return noADNodes ? .unbound : .unknown }
         if ["Not bound to Active Directory", "Not bound to Active Directory."].contains(text) { return .unbound }
         var values = [String: String]()
+        let sections = ["Advanced Options - User Experience", "Advanced Options - Mappings", "Advanced Options - Administrative"]
         for line in text.split(whereSeparator: \.isNewline) {
+            if sections.contains(line.trimmingCharacters(in: .whitespaces)) { continue }
             let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2 else { return .unknown }
             let key = parts[0].trimmingCharacters(in: .whitespaces)
@@ -124,7 +126,8 @@ enum SecurityInspector {
 
     static func session(_ result: CommandResult, uid: UInt32, console: UInt32?) throws -> Bool {
         if console == uid || result.success { return true }
-        guard case .exit = result.status, result.messages.contains("Could not find domain for user gui: \(uid)\n") else {
+        guard console != nil, case .exit = result.status,
+              result.messages.split(whereSeparator: \.isNewline).contains("Could not find domain for user gui: \(uid)") else {
             throw Block.guiSession
         }
         return false

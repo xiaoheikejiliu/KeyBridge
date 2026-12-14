@@ -15,6 +15,16 @@ enum MigrationCommand: Equatable {
         }
     }
 
+    var valid: Bool {
+        switch self {
+        case .user(let user), .shadow(let user), .token(let user), .uid(let user), .gid(let user), .setAdmin(let user, _):
+            return Identity.valid(user)
+        case .primary(let user, let gid): return Identity.valid(user) && gid > 500
+        case .remove(let user, let key): return Identity.valid(user) && key != .authority && key != .group
+        default: return true
+        }
+    }
+
     var argv: [String] {
         let read = ["/usr/bin/dscl", "-plist", "/Local/Default", "-read"]
         switch self {
@@ -70,6 +80,7 @@ extension CommandRunner {
 
 struct ProcessCommandRunner: CommandRunner {
     func run(_ command: MigrationCommand, authorization: WriteAuthorization?) throws -> CommandResult {
+        guard command.valid else { throw Block.invalidRecord }
         if command.writes {
             guard let authorization else { throw MigrationFailure.authorization }
             try authorization.check()
