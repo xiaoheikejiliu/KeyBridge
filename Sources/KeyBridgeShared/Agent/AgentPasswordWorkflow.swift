@@ -4,17 +4,26 @@ public protocol AgentDaemonService: Sendable {
     func health() async throws -> DaemonHealth
     func reportAgentHealth(_ report: AgentHealthReport) async throws
     func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws
+    func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws
+    func syncFileVault(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws
 }
 
 public extension AgentDaemonService {
     func reportAgentHealth(_ report: AgentHealthReport) async throws {}
+    func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws {
+        try await syncLocalPassword(username: username, oldPassword: oldPassword, newPassword: newPassword)
+    }
+    func syncFileVault(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws {}
 }
 
 extension DaemonClient: AgentDaemonService {}
 
 /// 不携带账号、口令或系统错误文本。区分远端结果未知、本地未确认和钥匙串未完成。
 public enum AgentPasswordResult: Equatable, Sendable {
-    case loggedIn, synced, cancelled, invalidInput, unavailable, manualSyncDisabled
+    case loggedIn, cancelled, invalidInput, unavailable, manualSyncDisabled
+    /// 本地账号与钥匙串均已更新。FileVault 未确认只需核实最后一步，勿重放本地改密。
+    case synced(fileVaultConfirmed: Bool)
+    public static var synced: Self { .synced(fileVaultConfirmed: true) }
     case authenticationFailed, changeFailed, confirmedOldPassword
     case indeterminate(PasswordChangeResolution.Reason)
     case localSyncUnconfirmed(domainChanged: Bool)
@@ -89,24 +98,24 @@ public struct AgentPasswordWorkflow: Sendable {
     }
 
     private func sync(_ old: SecureBuffer, _ new: SecureBuffer, domainChanged: Bool) async -> AgentPasswordResult {
+        let transaction = UUID()
         do {
             try await withCopies(old, new) { previous, next in
                 try await beforeWrite()
                 try Task.checkCancellation()
-                try await daemon.syncLocalPassword(username: localUsername, oldPassword: previous, newPassword: next)
+                try await daemon.syncLocalPassword(username: localUsername, oldPassword: previous, newPassword: next, transaction: transaction)
             }
-        } catch KeyBridgeXPCError.fileVaultSyncFailed {
-            // OD 已提交，但完整本地同步未确认。记录降级，不重试、不改变 UI 枚举。
-            return .localSyncUnconfirmed(domainChanged: domainChanged)
         } catch {
             // 断连或取消也可能发生在 OD 写入之后，不声称已回滚。
             return .localSyncUnconfirmed(domainChanged: domainChanged)
         }
         do {
-            try Task.checkCancellation()
-            try await keychain.changePassword(old: old, new: new)
-            return .synced
+            try await withCopies(old, new) { try await keychain.changePassword(old: $0, new: $1) }
         } catch { return .keychainNotUpdated }
+        do {
+            try await daemon.syncFileVault(username: localUsername, oldPassword: old, newPassword: new, transaction: transaction)
+            return .synced
+        } catch { return .synced(fileVaultConfirmed: false) }
     }
 
     private func withCopies<T>(_ old: SecureBuffer, _ new: SecureBuffer,

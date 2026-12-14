@@ -6,16 +6,20 @@ import Foundation
     func ping(withReply reply: @escaping (Data) -> Void)
     func health(withReply reply: @escaping (Data) -> Void)
     func reportAgentHealth(_ payload: Data, withReply reply: @escaping (Data?) -> Void)
-    func syncLocalPassword(username: String, oldPassword: Data, newPassword: Data,
+    func syncLocalPassword(username: String, oldPassword: Data, newPassword: Data, transaction: UUID?,
                            withReply reply: @escaping (Data?) -> Void)
+    func syncFileVault(username: String, oldPassword: Data, newPassword: Data, transaction: UUID,
+                       withReply reply: @escaping (Data?) -> Void)
 }
 
 public struct DaemonHealth: Codable, Equatable, Sendable {
     public let version: String
+    // v2 将 FileVault 从 OD 写入拆出；混用旧端时须在发送口令之前拒绝。
+    public static let currentProtocolVersion = 2
     public let protocolVersion: Int
     public let isRoot: Bool
 
-    public init(version: String, protocolVersion: Int = 1, isRoot: Bool) {
+    public init(version: String, protocolVersion: Int = DaemonHealth.currentProtocolVersion, isRoot: Bool) {
         self.version = version
         self.protocolVersion = protocolVersion
         self.isRoot = isRoot

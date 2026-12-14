@@ -136,6 +136,9 @@ def check_health(temp):
     assert collect() == '<result>DEGRADED|days=7|authdb=drifted|sync=2026-01-01T11:00:00Z</result>\n'
     file.write_text(json.dumps(original))
     assert collect() == '<result>OK|days=7|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'
+    for days, status in [(0, 'DEGRADED'), (1, 'OK')]:
+        file.write_text(json.dumps(original | dict(passwordDaysRemaining=days)))
+        assert collect() == f'<result>{status}|days={days}|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'
     for code in ['fileVaultVerificationFailed', 'fileVaultRefreshFailed', 'keychainNotUpdated']:
         file.write_text(json.dumps(original | dict(recentErrorCodes=[code], lastSyncOutcome='degraded')))
         assert collect() == '<result>DEGRADED|days=7|authdb=healthy|sync=2026-01-01T11:00:00Z</result>\n'

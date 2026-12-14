@@ -38,13 +38,32 @@ public struct DaemonClient: Sendable {
 
     /// 消耗两份独立的 UTF-8 缓冲区，包括失败和取消路径。
     public func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws {
+        try await sendPasswords(oldPassword, newPassword) { proxy, old, new, finish in
+            proxy.syncLocalPassword(username: username, oldPassword: old, newPassword: new, transaction: nil, withReply: finish)
+        }
+    }
+
+    public func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws {
+        try await sendPasswords(oldPassword, newPassword) { proxy, old, new, finish in
+            proxy.syncLocalPassword(username: username, oldPassword: old, newPassword: new, transaction: transaction, withReply: finish)
+        }
+    }
+
+    public func syncFileVault(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws {
+        try await sendPasswords(oldPassword, newPassword) { proxy, old, new, finish in
+            proxy.syncFileVault(username: username, oldPassword: old, newPassword: new, transaction: transaction, withReply: finish)
+        }
+    }
+
+    private func sendPasswords(_ oldPassword: SecureBuffer, _ newPassword: SecureBuffer,
+                               send: @escaping (KeyBridgeDaemonXPC, Data, Data, @escaping @Sendable (Data?) -> Void) -> Void) async throws {
         defer { oldPassword.wipe(); newPassword.wipe() }
         guard oldPassword !== newPassword else { throw KeyBridgeXPCError.invalidPassword }
         // 签名要求用于收到的消息；在同一条连接上先验证无敏感内容的回复，再发送口令。
         _ = try await request { proxy, finish in proxy.ping { finish($0) } } then: { proxy, finish in
             PasswordTransport(consuming: oldPassword).withWireData { old in
                 PasswordTransport(consuming: newPassword).withWireData { new in
-                    proxy.syncLocalPassword(username: username, oldPassword: old, newPassword: new, withReply: finish)
+                    send(proxy, old, new, finish)
                 }
             }
         }
@@ -69,7 +88,7 @@ public struct DaemonClient: Sendable {
         else { throw KeyBridgeXPCError.disconnected }
         guard let data = try await session.receive({ probe(proxy, $0) }),
               let health = try? JSONDecoder().decode(DaemonHealth.self, from: data),
-              health.protocolVersion == 1, health.isRoot else { throw KeyBridgeXPCError.invalidReply }
+              health.protocolVersion == DaemonHealth.currentProtocolVersion, health.isRoot else { throw KeyBridgeXPCError.invalidReply }
         if let change, let failure = try await session.receive({ change(proxy, $0) }) {
             throw (try? JSONDecoder().decode(KeyBridgeXPCError.self, from: failure)) ?? .invalidReply
         }

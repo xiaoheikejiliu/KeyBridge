@@ -3,7 +3,8 @@ import OpenDirectory
 
 protocol LocalAccountService: Sendable {
     func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer,
-                        afterChange: (UUID?) throws -> Void) throws
+                        afterChange: (UUID?) -> Void) throws
+    func withAuthorizedGUID(username: String, callerUID: uid_t, perform: (UUID?) throws -> Void) throws
 }
 
 enum LocalAccountPolicy {
@@ -61,27 +62,37 @@ struct OpenDirectoryLocalAccountService: LocalAccountService {
     }
 
     func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer,
-                        afterChange: (UUID?) throws -> Void = { _ in }) throws {
+                        afterChange: (UUID?) -> Void = { _ in }) throws {
+        try withAuthorizedRecord(username: username, callerUID: callerUID) { record in
+            let guid = Self.guid(record)
+            try change(record, oldPassword, newPassword)
+            afterChange(guid)
+        }
+    }
+
+    func withAuthorizedGUID(username: String, callerUID: uid_t, perform: (UUID?) throws -> Void) throws {
+        try withAuthorizedRecord(username: username, callerUID: callerUID) { try perform(Self.guid($0)) }
+    }
+
+    private static func guid(_ record: ODRecordRef) -> UUID? {
+        let values = ODRecordCopyValues(record, kODAttributeTypeGUID, nil)?.takeRetainedValue() as? [String]
+        return values?.count == 1 ? values?.first.flatMap(UUID.init(uuidString:)) : nil
+    }
+
+    private func withAuthorizedRecord(username: String, callerUID: uid_t, perform: (ODRecordRef) throws -> Void) throws {
         try LocalAccountPolicy.validate(username: username)
         if callerUID == 0 {
             // root 可以代表不同用户；只有查询并授权后才知道应计入哪个 UID。
             let target = try lookup(username, callerUID)
             try limiter.attempt(uid: target.uid) {
-                try changeAndVerify(target.record)
+                try perform(target.record)
             }
         } else {
             // 非 root 只允许操作本人，目录查询之前就能按内核提供的 UID 占位并限流。
             try limiter.attempt(uid: callerUID) {
                 let target = try lookup(username, callerUID)
-                try changeAndVerify(target.record)
+                try perform(target.record)
             }
-        }
-
-        func changeAndVerify(_ record: ODRecordRef) throws {
-            let values = ODRecordCopyValues(record, kODAttributeTypeGUID, nil)?.takeRetainedValue() as? [String]
-            let guid = values?.count == 1 ? values?.first.flatMap(UUID.init(uuidString:)) : nil
-            try change(record, oldPassword, newPassword)
-            try afterChange(guid)
         }
     }
 

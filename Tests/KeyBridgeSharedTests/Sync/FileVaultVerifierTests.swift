@@ -43,10 +43,10 @@ final class FileVaultVerifierTests: XCTestCase {
             return true
         }
 
-        func check(uid: uid_t = 0, authorized: Bool = true, trusted: Bool = true) -> FileVaultStatus {
+        func check(uid: uid_t = 0, authorized: Bool = true, trusted: Bool = true, expectedGUID: UUID? = id) -> FileVaultStatus {
             SystemFileVaultVerifier(runner: self, guid: { _ in id },
                                     gate: { TokenWriteGate(uid: uid, authorized: authorized, trustedDaemon: trusted) },
-                                    refresher: self).verifyAndPlan(username: "alice")
+                                    refresher: self).verifyAndPlan(username: "alice", expectedGUID: expectedGUID)
         }
     }
 
@@ -61,6 +61,13 @@ final class FileVaultVerifierTests: XCTestCase {
         let on = Fixture()
         XCTAssertEqual(on.check(), .membershipVerified)
         XCTAssertEqual(on.reads.withLock { $0 }, [.status, .token("alice"), .cryptoUsers])
+        XCTAssertTrue(on.writes.withLock { $0.isEmpty })
+    }
+
+    func testExistingMembershipRejectsMissingOrReplacedOriginalGUID() {
+        let on = Fixture()
+        XCTAssertEqual(on.check(expectedGUID: nil), .identityUnknown)
+        XCTAssertEqual(on.check(expectedGUID: UUID()), .identityUnknown)
         XCTAssertTrue(on.writes.withLock { $0.isEmpty })
     }
 

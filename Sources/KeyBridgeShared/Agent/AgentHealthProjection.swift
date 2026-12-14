@@ -11,9 +11,9 @@ extension AgentState {
         let outcome: AuditOutcome?, code: AuditErrorCode?
         switch lastSyncResult {
         case nil: (outcome, code) = (nil, nil)
-        case .synced, .loggedIn: (outcome, code) = (.success, nil)
+        case .synced(true), .loggedIn: (outcome, code) = (.success, nil)
         case .keychainNotUpdated: (outcome, code) = (.degraded, .keychainNotUpdated)
-        case .localSyncUnconfirmed, .indeterminate: (outcome, code) = (.degraded, .syncFailed)
+        case .synced(false), .localSyncUnconfirmed, .indeterminate: (outcome, code) = (.degraded, .syncFailed)
         case .cancelled, .invalidInput, .manualSyncDisabled: (outcome, code) = (.blocked, .policyRejected)
         case .authenticationFailed: (outcome, code) = (.failure, .authenticationFailed)
         case .unavailable, .changeFailed, .confirmedOldPassword: (outcome, code) = (.failure, .syncFailed)

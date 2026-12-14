@@ -21,12 +21,18 @@ final class MDMHealthAggregatorTests: XCTestCase {
         }
     }
 
-    func testAgentCannotConstructOrDecodePrivilegedErrors() throws {
-        for code: AuditErrorCode in [.authDBMismatch, .selfHealFailed, .unauthorizedCaller, .migrationFailed,
-                                     .fileVaultVerificationFailed, .fileVaultRefreshFailed, .rateLimited] {
-            XCTAssertThrowsError(try AgentHealthReport(kerberosStatus: .healthy, networkMode: .online, recentErrorCode: code))
+    func testAgentCanOnlyConstructAndDecodeProjectedErrorCodes() throws {
+        let projected: Set<AuditErrorCode> = [.authenticationFailed, .policyRejected, .syncFailed, .keychainNotUpdated]
+        for code in AuditErrorCode.allCases {
             let fields = ["kerberosStatus": "healthy", "networkMode": "online", "recentErrorCode": code.rawValue]
-            XCTAssertThrowsError(try AgentHealthReport.decode(JSONEncoder().encode(fields))) {
+            let wire = try JSONEncoder().encode(fields)
+            if projected.contains(code) {
+                let report = try AgentHealthReport(kerberosStatus: .healthy, networkMode: .online, recentErrorCode: code)
+                XCTAssertEqual(try AgentHealthReport.decode(wire), report)
+                continue
+            }
+            XCTAssertThrowsError(try AgentHealthReport(kerberosStatus: .healthy, networkMode: .online, recentErrorCode: code))
+            XCTAssertThrowsError(try AgentHealthReport.decode(wire)) {
                 XCTAssertEqual($0 as? MDMHealthSnapshotError, .invalidSnapshot)
             }
         }

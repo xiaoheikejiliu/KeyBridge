@@ -22,7 +22,7 @@ public enum MDMExtensionAttribute {
         if snapshot.kerberosStatus == .expired || snapshot.kerberosStatus == .unavailable
             || snapshot.authDBStatus == .drifted || snapshot.networkMode == .offline
             || snapshot.lastSyncOutcome.map({ $0 != .success }) == true
-            || snapshot.passwordDaysRemaining.map({ $0 < 0 }) == true {
+            || snapshot.passwordDaysRemaining.map({ $0 <= 0 }) == true {
             status = "DEGRADED"
         } else if snapshot.kerberosStatus == .healthy && snapshot.authDBStatus == .healthy
             && snapshot.networkMode == .online && snapshot.lastSyncOutcome == .success

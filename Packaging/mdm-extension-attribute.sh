@@ -63,7 +63,7 @@ sub summarize {
     return unless $days eq 'null' || $days =~ /\A-?[0-9]{1,19}\z/;
     my $status = 'UNKNOWN';
     if ($kerberos =~ /\A(?:expired|unavailable)\z/ || $authdb eq 'drifted' || $network eq 'offline'
-        || (defined($outcome) && $outcome ne 'success') || $days =~ /^-/) {
+        || (defined($outcome) && $outcome ne 'success') || ($days ne 'null' && $days <= 0)) {
         $status = 'DEGRADED';
     } elsif ($kerberos eq 'healthy' && $authdb eq 'healthy' && $network eq 'online'
         && ($outcome // '') eq 'success' && defined($sync)) {

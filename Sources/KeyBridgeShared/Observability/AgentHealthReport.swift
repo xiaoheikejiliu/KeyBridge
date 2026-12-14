@@ -5,8 +5,7 @@ public struct AgentHealthReport: Codable, Equatable, Sendable {
     public static let maximumBytes = 4096
     static let validDays = -3650...3650
     private static let allowedErrors: Set<AuditErrorCode> = [
-        .networkUnavailable, .timedOut, .directoryUnavailable, .authenticationFailed, .syncFailed,
-        .localAccountFailed, .invalidConfiguration, .keychainNotUpdated, .internalFailure, .policyRejected
+        .authenticationFailed, .policyRejected, .syncFailed, .keychainNotUpdated
     ]
 
     public let kerberosStatus: MDMHealthSnapshot.KerberosStatus

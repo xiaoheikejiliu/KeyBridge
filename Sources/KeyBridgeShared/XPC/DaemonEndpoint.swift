@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// 实现只在 M09 核发一次性授权之后调用。仅同步借用本次请求的锁页口令。
 @_spi(Daemon) public protocol CredentialedFileVaultRefresher: Sendable {
@@ -6,32 +7,39 @@ import Foundation
 }
 
 struct RequestRefresher: PrivilegedTokenRefresher {
-    let odGUID: UUID?
+    let odGUID: UUID
     let backend: any CredentialedFileVaultRefresher
     let old: SecureBuffer
     let new: SecureBuffer
 
     func refresh(authorization: consuming FileVaultWriteAuthorization) -> Bool {
-        // 不允许同名重建的账号接收原账号的口令。
         guard authorization.guid == odGUID else { return false }
         return backend.refresh(authorization: consume authorization, old: old, new: new)
     }
 }
 
 @_spi(Daemon) public final class DaemonEndpoint: NSObject, KeyBridgeDaemonXPC, Sendable {
-    typealias Verifier = @Sendable (UUID?, SecureBuffer, SecureBuffer) -> any FileVaultTokenVerifier
+    typealias Verifier = @Sendable (String, UUID, SecureBuffer, SecureBuffer) -> FileVaultStatus
+    private struct Binding {
+        let caller: uid_t
+        let transaction: UUID
+        let guid: UUID
+        let expires: ContinuousClock.Instant
+    }
+    // 按已授权的本地短名保存最近一次 OD 提交，不保存口令；重启、超时或覆盖一律未确认。
+    private let bindings = OSAllocatedUnfairLock(initialState: [String: Binding]())
     private let status: Data
     private let accounts: any LocalAccountService
     private let verifier: Verifier
     private let audit: AuditCollector
     private let aggregator: MDMHealthAggregator
 
-    /// 系统刷新仍须通过 M09 的 root / 签名 / 显式写入门禁，并通过写后复核。
     public convenience init(version: String, refresher: any CredentialedFileVaultRefresher = PrivilegedFileVaultRefresher(),
                             aggregator: MDMHealthAggregator? = nil) throws {
         try self.init(health: DaemonHealth(version: version, isRoot: geteuid() == 0),
-                      accounts: OpenDirectoryLocalAccountService(), aggregator: aggregator) { guid, old, new in
-            SystemFileVaultVerifier(refresher: RequestRefresher(odGUID: guid, backend: refresher, old: old, new: new))
+                      accounts: OpenDirectoryLocalAccountService(), aggregator: aggregator) { name, guid, old, new in
+            let backend = RequestRefresher(odGUID: guid, backend: refresher, old: old, new: new)
+            return SystemFileVaultVerifier(refresher: backend).verifyAndPlan(username: name, expectedGUID: guid)
         }
     }
 
@@ -61,14 +69,55 @@ struct RequestRefresher: PrivilegedTokenRefresher {
     }
 
     public func syncLocalPassword(username: String, oldPassword: consuming Data, newPassword: consuming Data,
-                                  withReply reply: @escaping (Data?) -> Void) {
+                                  transaction: UUID?, withReply reply: @escaping (Data?) -> Void) {
+        handle(old: consume oldPassword, new: consume newPassword, reply: reply) { uid, old, new in
+            try accounts.changePassword(username: username, callerUID: uid, oldPassword: old, newPassword: new) { guid in
+                bindings.withLock { table in
+                    let now = ContinuousClock.now
+                    table = table.filter { $0.value.expires > now }
+                    table[username] = nil
+                    if let transaction, let guid, table.count < 1024 {
+                        table[username] = Binding(caller: uid, transaction: transaction, guid: guid, expires: now + .seconds(60))
+                    }
+                }
+            }
+        }
+    }
+
+    public func syncFileVault(username: String, oldPassword: consuming Data, newPassword: consuming Data,
+                              transaction: UUID, withReply reply: @escaping (Data?) -> Void) {
+        handle(old: consume oldPassword, new: consume newPassword, reply: reply) { uid, old, new in
+            // 与 OD 共用每目标 UID 占位，在独立请求中重新授权，并核对首次 OD 授权的 GUID。
+            try accounts.withAuthorizedGUID(username: username, callerUID: uid) { current in
+                let original = bindings.withLock { table -> UUID? in
+                    guard let binding = table[username], binding.caller == uid, binding.transaction == transaction else { return nil }
+                    table[username] = nil
+                    return binding.expires > .now ? binding.guid : nil
+                }
+                guard let original, current == original else { throw VaultFailure(code: .fileVaultVerificationFailed) }
+                switch verifier(username, original, old, new) {
+                case .disabled, .membershipVerified, .refreshedAndVerified: break
+                case .refreshRequired: throw VaultFailure(code: .fileVaultRefreshFailed)
+                default: throw VaultFailure(code: .fileVaultVerificationFailed)
+                }
+            }
+        }
+    }
+
+    private struct VaultFailure: Error { let code: AuditErrorCode }
+
+    private func handle(old: consuming Data, new: consuming Data, reply: (Data?) -> Void,
+                        operation: (uid_t, SecureBuffer, SecureBuffer) throws -> Void) {
         do {
-            try change(username: username, old: consume oldPassword, new: consume newPassword)
-            audit.record(.init(kind: .passwordSync, outcome: .success))
-            reply(nil)
+            guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier else { throw KeyBridgeXPCError.permissionDenied }
+            let previous = try PasswordTransport(receiving: consume old).consumeBuffer()
+            defer { previous.wipe() }
+            let next = try PasswordTransport(receiving: consume new).consumeBuffer()
+            defer { next.wipe() }
+            try operation(uid, previous, next)
         } catch let partial as VaultFailure {
             audit.record(.init(kind: .passwordSync, outcome: .degraded, errorCode: partial.code))
-            reply(Self.failure(.fileVaultSyncFailed))
+            reply(Self.failure(.fileVaultSyncFailed)); return
         } catch {
             let code = error as? KeyBridgeXPCError ?? .serviceUnavailable
             let reason: AuditErrorCode = switch code {
@@ -77,31 +126,9 @@ struct RequestRefresher: PrivilegedTokenRefresher {
             default: .localAccountFailed
             }
             audit.record(.init(kind: .passwordSync, outcome: .failure, errorCode: reason))
-            reply(Self.failure(code))
+            reply(Self.failure(code)); return
         }
-    }
-
-    private struct VaultFailure: Error { let code: AuditErrorCode }
-
-    private func change(username: String, old: consuming Data, new: consuming Data) throws {
-        // 必须在当前 XPC 消息的同步调用栈中读取，不信任请求提供的身份。
-        guard let uid = NSXPCConnection.current()?.effectiveUserIdentifier else { throw KeyBridgeXPCError.permissionDenied }
-        let oldBuffer = try PasswordTransport(receiving: consume old).consumeBuffer()
-        defer { oldBuffer.wipe() }
-        let newBuffer = try PasswordTransport(receiving: consume new).consumeBuffer()
-        defer { newBuffer.wipe() }
-        // OD 会消费其输入；在任何不可逆写入前准备好刷新器专属副本。
-        let previous = try oldBuffer.withUnsafeBytes(SecureBuffer.init(copying:))
-        defer { previous.wipe() }
-        let next = try newBuffer.withUnsafeBytes(SecureBuffer.init(copying:))
-        defer { next.wipe() }
-        try accounts.changePassword(username: username, callerUID: uid, oldPassword: oldBuffer, newPassword: newBuffer) { guid in
-            // 保留 OD 的每 UID 占位直到写后核验结束，拒绝并发重放。
-            switch verifier(guid, previous, next).verifyAndPlan(username: username) {
-            case .disabled, .membershipVerified, .refreshedAndVerified: return
-            case .refreshRequired: throw VaultFailure(code: .fileVaultRefreshFailed)
-            default: throw VaultFailure(code: .fileVaultVerificationFailed)
-            }
-        }
+        audit.record(.init(kind: .passwordSync, outcome: .success))
+        reply(nil)
     }
 }

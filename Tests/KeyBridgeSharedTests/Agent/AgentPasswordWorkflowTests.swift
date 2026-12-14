@@ -41,9 +41,13 @@ private actor Trace: KerberosClient, AgentDaemonService, LoginKeychainService {
         XCTAssertTrue(oldPassword.withUnsafeBytes { $0.first == 1 })
         XCTAssertTrue(newPassword.withUnsafeBytes { $0.first == 2 })
         if scenario == .daemonError { throw KeyBridgeXPCError.timedOut }
-        if scenario == .vaultError { throw KeyBridgeXPCError.fileVaultSyncFailed }
         oldPassword.wipe(); newPassword.wipe()
         if scenario == .cancelAfterDaemon { withUnsafeCurrentTask { $0?.cancel() } }
+    }
+
+    func syncFileVault(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer, transaction: UUID) async throws {
+        record("vault", oldPassword, newPassword)
+        if scenario == .vaultError { throw KeyBridgeXPCError.fileVaultSyncFailed }
     }
 
     func changePassword(old: SecureBuffer, new: SecureBuffer) async throws {
@@ -98,15 +102,15 @@ final class AgentPasswordWorkflowTests: XCTestCase {
     }
 
     func testChangeAndReconciliationNeverResubmit() async throws {
-        try await run(.success, expected: .synced, calls: ["AD", "daemon", "keychain"])
-        try await run(.newAccepted, expected: .synced, calls: ["AD", "TGT-new", "daemon", "keychain"])
+        try await run(.success, expected: .synced, calls: ["AD", "daemon", "keychain", "vault"])
+        try await run(.newAccepted, expected: .synced, calls: ["AD", "TGT-new", "daemon", "keychain", "vault"])
         try await run(.oldAccepted, expected: .confirmedOldPassword, calls: ["AD", "TGT-new", "TGT-old"])
         try await run(.uncertain, expected: .indeterminate(.unreachable), calls: ["AD", "TGT-new"])
         try await run(.denied, expected: .changeFailed, calls: ["AD"])
     }
 
     func testPartialSyncAndCancellation() async throws {
-        try await run(.vaultError, expected: .localSyncUnconfirmed(domainChanged: true), calls: ["AD", "daemon"])
+        try await run(.vaultError, expected: .synced(fileVaultConfirmed: false), calls: ["AD", "daemon", "keychain", "vault"])
         try await run(.daemonError, expected: .localSyncUnconfirmed(domainChanged: true), calls: ["AD", "daemon"])
         try await run(.keychainError, expected: .keychainNotUpdated, calls: ["AD", "daemon", "keychain"])
         try await run(.cancelAfterAD, expected: .localSyncUnconfirmed(domainChanged: true), calls: ["AD"])
@@ -116,7 +120,7 @@ final class AgentPasswordWorkflowTests: XCTestCase {
     func testManualPolicyAndDomainValidationPrecedeLocalSync() async throws {
         try await run(.success, manual: false, expected: .manualSyncDisabled, calls: [])
         try await run(.denied, manual: true, expected: .authenticationFailed, calls: ["TGT-new"])
-        try await run(.success, manual: true, expected: .synced, calls: ["TGT-new", "daemon", "keychain"])
+        try await run(.success, manual: true, expected: .synced, calls: ["TGT-new", "daemon", "keychain", "vault"])
     }
 
     func testPolicyRevokedAfterTGTStopsBeforeLocalWrite() async throws {

@@ -3,14 +3,17 @@ import XCTest
 import os
 @_spi(Daemon) @testable import KeyBridgeShared
 
-private final class MockAccounts: LocalAccountService {
+final class MockAccounts: LocalAccountService {
     static let guid = UUID()
+    let currentGUID = OSAllocatedUnfairLock(initialState: Optional(guid))
+    let stages = OSAllocatedUnfairLock(initialState: [String]())
     let captured = OSAllocatedUnfairLock(initialState: [SecureBuffer]())
     let entered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
 
     func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer,
-                        afterChange: (UUID?) throws -> Void) throws {
+                        afterChange: (UUID?) -> Void) throws {
+        stages.withLock { $0.append("OD") }
         XCTAssertEqual(callerUID, geteuid())
         XCTAssertTrue(oldPassword.withUnsafeBytes { $0.elementsEqual([1, 2, 3]) })
         XCTAssertTrue(newPassword.withUnsafeBytes { $0.elementsEqual(repeatElement(UInt8(4), count: 128)) })
@@ -22,31 +25,32 @@ private final class MockAccounts: LocalAccountService {
         case "slow": _ = release.wait(timeout: .now() + 3)
         default: throw NSError(domain: "private-details", code: 42)
         }
-        try afterChange(Self.guid)
+        afterChange(currentGUID.withLock { $0 })
+    }
+
+    func withAuthorizedGUID(username: String, callerUID: uid_t, perform: (UUID?) throws -> Void) throws {
+        XCTAssertEqual(callerUID, geteuid())
+        XCTAssertEqual(username, "alice")
+        stages.withLock { $0.append("FileVault") }
+        try perform(currentGUID.withLock { $0 })
     }
 }
 
-private struct FixedVault: FileVaultTokenVerifier {
-    let result: FileVaultStatus
-    func verifyAndPlan(username: String) -> FileVaultStatus { result }
-}
-
 /// 只有测试 target 中的匿名 listener 导出未设置签名要求的连接。
-private final class AnonymousServer: NSObject, NSXPCListenerDelegate {
-    let accounts = MockAccounts()
+final class AnonymousServer: NSObject, NSXPCListenerDelegate {
+    let accounts: MockAccounts
     let listener = NSXPCListener.anonymous()
     let status: DaemonHealth
     let reject: Bool
 
     let audit = AuditCollector()
-    let verifier: DaemonEndpoint.Verifier
-    let aggregator: MDMHealthAggregator?
+    let endpoint: DaemonEndpoint
 
     init(isRoot: Bool = true, reject: Bool = false, aggregator: MDMHealthAggregator? = nil,
-         verifier: @escaping DaemonEndpoint.Verifier = { _, _, _ in FixedVault(result: .membershipVerified) }) {
-        self.aggregator = aggregator
-        self.verifier = verifier
+         verifier: @escaping DaemonEndpoint.Verifier = { _, _, _, _ in .membershipVerified }) {
+        accounts = MockAccounts()
         status = DaemonHealth(version: "0.1.0", isRoot: isRoot)
+        endpoint = try! DaemonEndpoint(health: status, accounts: accounts, audit: audit, aggregator: aggregator, verifier: verifier)
         self.reject = reject
         super.init()
         listener.delegate = self
@@ -54,8 +58,7 @@ private final class AnonymousServer: NSObject, NSXPCListenerDelegate {
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        guard !reject, let endpoint = try? DaemonEndpoint(health: status, accounts: accounts, audit: audit,
-                                                          aggregator: aggregator, verifier: verifier) else { return false }
+        guard !reject else { return false }
         connection.exportedInterface = NSXPCInterface(with: KeyBridgeDaemonXPC.self)
         connection.exportedObject = endpoint
         connection.activate()
@@ -68,19 +71,14 @@ private final class AnonymousServer: NSObject, NSXPCListenerDelegate {
     }
 }
 
-// Sync 测试复用真实 XPC 往返，仅账号写入与 FileVault 核验为夹具。
-func withFileVaultFailureClient(_ body: (DaemonClient) async throws -> Void) async throws {
-    let server = AnonymousServer { _, _, _ in FixedVault(result: .statusUnknown) }
-    defer { server.listener.invalidate() }
-    try await body(server.client())
-    XCTAssertEqual(server.audit.recentEvents().map(\.errorCode), [.fileVaultVerificationFailed])
-}
-
-private func change(_ client: DaemonClient, username: String) async throws {
+private func change(_ client: DaemonClient, username: String, transaction: UUID? = nil, vault: Bool = false) async throws {
     var a: [UInt8] = [1, 2, 3], b = [UInt8](repeating: 4, count: 128)
     let old = try SecureBuffer(consuming: &a), new = try SecureBuffer(consuming: &b)
     defer { assertWiped([old, new]) }
-    try await client.syncLocalPassword(username: username, oldPassword: old, newPassword: new)
+    if let transaction {
+        if vault { try await client.syncFileVault(username: username, oldPassword: old, newPassword: new, transaction: transaction) }
+        else { try await client.syncLocalPassword(username: username, oldPassword: old, newPassword: new, transaction: transaction) }
+    } else { try await client.syncLocalPassword(username: username, oldPassword: old, newPassword: new) }
 }
 
 private func assertWiped(_ buffers: [SecureBuffer]) {
@@ -134,13 +132,16 @@ final class DaemonRoundTripTests: XCTestCase {
     func testControlledRefreshKeepsIndependentCredentialsAndWipesBeforeReply() async throws {
         for repair in [true, false] {
             let fixture = VaultFixture(repair: repair)
-            let server = AnonymousServer { guid, old, new in
+            let server = AnonymousServer { name, guid, old, new in
                 SystemFileVaultVerifier(runner: fixture, guid: { _ in fixture.guid },
                     gate: { .init(uid: 0, authorized: true, trustedDaemon: true) },
-                    refresher: RequestRefresher(odGUID: guid, backend: fixture, old: old, new: new))
+                    refresher: RequestRefresher(odGUID: guid, backend: fixture, old: old, new: new)).verifyAndPlan(username: name, expectedGUID: guid)
             }
             defer { server.listener.invalidate() }
-            do { try await change(server.client(), username: "alice"); XCTAssertTrue(repair) }
+            let id = UUID()
+            try await change(server.client(), username: "alice", transaction: id)
+            XCTAssertTrue(fixture.buffers.withLock { $0.isEmpty })
+            do { try await change(server.client(), username: "alice", transaction: id, vault: true); XCTAssertTrue(repair) }
             catch { XCTAssertFalse(repair); XCTAssertEqual(error as? KeyBridgeXPCError, .fileVaultSyncFailed) }
             assertWiped(fixture.buffers.withLock { $0 })
             assertWiped(server.accounts.captured.withLock { $0 })
@@ -153,11 +154,38 @@ final class DaemonRoundTripTests: XCTestCase {
 
     func testDisabledAndUnknownAreNotRefreshSuccess() async throws {
         for status: FileVaultStatus in [.disabled, .statusUnknown] {
-            let server = AnonymousServer { _, _, _ in FixedVault(result: status) }
+            let server = AnonymousServer { _, _, _, _ in status }
             defer { server.listener.invalidate() }
-            do { try await change(server.client(), username: "alice"); XCTAssertEqual(status, .disabled) }
+            let id = UUID()
+            try await change(server.client(), username: "alice", transaction: id)
+            do { try await change(server.client(), username: "alice", transaction: id, vault: true); XCTAssertEqual(status, .disabled) }
             catch { XCTAssertEqual(error as? KeyBridgeXPCError, .fileVaultSyncFailed); XCTAssertEqual(status, .statusUnknown) }
             XCTAssertEqual(server.audit.recentEvents().last?.errorCode, status == .disabled ? nil : .fileVaultVerificationFailed)
+        }
+    }
+
+    func testMembershipRequiresOriginalGUIDAcrossConnections() async throws {
+        for original in [nil, MockAccounts.guid] {
+            let server = AnonymousServer { _, _, _, _ in XCTFail("身份变更不得进入成员资格快速路径"); return .membershipVerified }
+            defer { server.listener.invalidate() }
+            server.accounts.currentGUID.withLock { $0 = original }
+            let id = UUID()
+            try await change(server.client(), username: "alice", transaction: id)
+            server.accounts.currentGUID.withLock { $0 = UUID() }
+            do { try await change(server.client(), username: "alice", transaction: id, vault: true); XCTFail() }
+            catch { XCTAssertEqual(error as? KeyBridgeXPCError, .fileVaultSyncFailed) }
+            XCTAssertEqual(server.audit.recentEvents().last?.errorCode, .fileVaultVerificationFailed)
+        }
+    }
+
+    func testVaultBindingIsTransactionSpecificAndSingleUse() async throws {
+        let server = AnonymousServer()
+        defer { server.listener.invalidate() }
+        let id = UUID(), client = server.client()
+        try await change(client, username: "alice", transaction: id)
+        for (transaction, allowed) in [(UUID(), false), (id, true), (id, false)] {
+            do { try await change(client, username: "alice", transaction: transaction, vault: true); XCTAssertTrue(allowed) }
+            catch { XCTAssertFalse(allowed); XCTAssertEqual(error as? KeyBridgeXPCError, .fileVaultSyncFailed) }
         }
     }
 
@@ -181,7 +209,7 @@ final class DaemonRoundTripTests: XCTestCase {
         let server = AnonymousServer(aggregator: aggregator)
         defer { server.listener.invalidate() }
         let client = server.client()
-        let a = try AgentHealthReport(kerberosStatus: .expired, networkMode: .online, recentErrorCode: .timedOut)
+        let a = try AgentHealthReport(kerberosStatus: .expired, networkMode: .online, recentErrorCode: .authenticationFailed)
         let b = try AgentHealthReport(kerberosStatus: .unavailable, networkMode: .offline, recentErrorCode: .syncFailed)
         let cancelled = Task {
             withUnsafeCurrentTask { $0?.cancel() }
@@ -193,7 +221,7 @@ final class DaemonRoundTripTests: XCTestCase {
         async let second: Void = client.reportAgentHealth(b)
         _ = try await (first, second)
         let result = try MDMExtensionAttribute.read(from: file)
-        XCTAssertEqual(Set(result.recentErrorCodes), [.timedOut, .syncFailed])
+        XCTAssertEqual(Set(result.recentErrorCodes), [.authenticationFailed, .syncFailed])
     }
     func testInterruptionImmediatelyInvalidatesAndNeverReconnects() async {
         let server = AnonymousServer()

@@ -15,8 +15,7 @@ extension DaemonClient: LocalPasswordUpdater {
             try await syncLocalPassword(username: username, oldPassword: oldPassword, newPassword: newPassword)
         } catch KeyBridgeXPCError.timedOut { throw .timedOut }
         catch KeyBridgeXPCError.disconnected { throw .disconnected }
-        // FileVault 核验位于 OD 提交之后，不能当成改密被拒而重放。
-        catch KeyBridgeXPCError.invalidReply, KeyBridgeXPCError.fileVaultSyncFailed { throw .outcomeUnknown }
+        catch KeyBridgeXPCError.invalidReply { throw .outcomeUnknown }
         catch is KeyBridgeXPCError { throw .rejected }
         catch { throw .outcomeUnknown } // 包括发出请求后取消
     }

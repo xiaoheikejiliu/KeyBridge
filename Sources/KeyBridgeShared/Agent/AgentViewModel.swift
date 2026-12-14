@@ -169,7 +169,7 @@ public final class AgentViewModel: ObservableObject {
         subscriptions.append(Task { [weak self] in
             let health = try? await service.health()
             guard !Task.isCancelled else { return }
-            self?.state.daemonAvailable = health?.isRoot == true && health?.protocolVersion == 1
+            self?.state.daemonAvailable = health?.isRoot == true && health?.protocolVersion == DaemonHealth.currentProtocolVersion
         })
         guard let realm = config.kerberosRealm else { return }
         let principal = "\(username)@\(realm)"
@@ -283,7 +283,7 @@ public final class AgentViewModel: ObservableObject {
                     return
                 }
                 switch result {
-                case .indeterminate, .localSyncUnconfirmed, .keychainNotUpdated:
+                case .synced(false), .indeterminate, .localSyncUnconfirmed, .keychainNotUpdated:
                     state.writeReview = .completed(result)
                 default: break
                 }
