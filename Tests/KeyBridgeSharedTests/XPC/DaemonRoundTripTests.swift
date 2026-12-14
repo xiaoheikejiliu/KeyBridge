@@ -68,6 +68,14 @@ private final class AnonymousServer: NSObject, NSXPCListenerDelegate {
     }
 }
 
+// Sync 测试复用真实 XPC 往返，仅账号写入与 FileVault 核验为夹具。
+func withFileVaultFailureClient(_ body: (DaemonClient) async throws -> Void) async throws {
+    let server = AnonymousServer { _, _, _ in FixedVault(result: .statusUnknown) }
+    defer { server.listener.invalidate() }
+    try await body(server.client())
+    XCTAssertEqual(server.audit.recentEvents().map(\.errorCode), [.fileVaultVerificationFailed])
+}
+
 private func change(_ client: DaemonClient, username: String) async throws {
     var a: [UInt8] = [1, 2, 3], b = [UInt8](repeating: 4, count: 128)
     let old = try SecureBuffer(consuming: &a), new = try SecureBuffer(consuming: &b)

@@ -52,7 +52,7 @@ sub summarize {
     my $errors = $j->{recentErrorCodes};
     return unless ref($errors) eq 'ARRAY' && @$errors <= 16;
     for my $code (@$errors) {
-        return unless token($code, qr/invalidConfiguration|authenticationFailed|policyRejected|directoryUnavailable|networkUnavailable|timedOut|localAccountFailed|syncFailed|migrationFailed|authDBMismatch|selfHealFailed|unauthorizedCaller|rateLimited|internalFailure/);
+        return unless token($code, qr/invalidConfiguration|authenticationFailed|policyRejected|directoryUnavailable|networkUnavailable|timedOut|localAccountFailed|syncFailed|migrationFailed|authDBMismatch|selfHealFailed|unauthorizedCaller|rateLimited|internalFailure|fileVaultVerificationFailed|fileVaultRefreshFailed|keychainNotUpdated/);
     }
     my $outcome = token($j->{lastSyncOutcome}, qr/success|failure|degraded|blocked/);
     my $sync = timestamp($j->{lastSyncAt});

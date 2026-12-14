@@ -145,6 +145,10 @@ final class AgentViewModelTests: XCTestCase {
         vm.refresh()
         try await eventually { await session.reports.last?.passwordDaysRemaining == 0 }
         XCTAssertEqual(vm.state.icon, .expired)
+        // B 已被服务端接收但回复断连；恢复 A 不能命中上次成功的去重缓存。
+        await session.update(.init(userAccountControl: 512, passwordExpiryTime: ADTime.fileTime(from: clock.now().addingTimeInterval(5 * 86400))))
+        vm.refresh()
+        try await eventually { await session.reports.last == initial.last }
         vm.submit(.manualSync, username: "hidden-user", config: vm.state.config, password: try input(), old: try input())
         try await eventually { await session.reports.last?.lastSyncOutcome == .success }
         let reports = await session.reports

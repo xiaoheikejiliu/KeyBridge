@@ -52,6 +52,7 @@ struct RequestRefresher: PrivilegedTokenRefresher {
             reply(Self.failure(.invalidHealthReport)); return
         }
         do { try aggregator.update(agent: report); reply(nil) }
+        catch KeyBridgeXPCError.rateLimited { reply(Self.failure(.rateLimited)) }
         catch { reply(Self.failure(.serviceUnavailable)) }
     }
 

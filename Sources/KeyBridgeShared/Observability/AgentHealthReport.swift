@@ -4,6 +4,10 @@ import Foundation
 public struct AgentHealthReport: Codable, Equatable, Sendable {
     public static let maximumBytes = 4096
     static let validDays = -3650...3650
+    private static let allowedErrors: Set<AuditErrorCode> = [
+        .networkUnavailable, .timedOut, .directoryUnavailable, .authenticationFailed, .syncFailed,
+        .localAccountFailed, .invalidConfiguration, .keychainNotUpdated, .internalFailure, .policyRejected
+    ]
 
     public let kerberosStatus: MDMHealthSnapshot.KerberosStatus
     public let passwordDaysRemaining: Int?
@@ -16,6 +20,9 @@ public struct AgentHealthReport: Codable, Equatable, Sendable {
                 lastSyncAt: Date? = nil, lastSyncOutcome: AuditOutcome? = nil,
                 networkMode: MDMHealthSnapshot.NetworkMode, recentErrorCode: AuditErrorCode? = nil) throws {
         if let passwordDaysRemaining, !Self.validDays.contains(passwordDaysRemaining) {
+            throw MDMHealthSnapshotError.invalidSnapshot
+        }
+        if let recentErrorCode, !Self.allowedErrors.contains(recentErrorCode) {
             throw MDMHealthSnapshotError.invalidSnapshot
         }
         self.kerberosStatus = kerberosStatus

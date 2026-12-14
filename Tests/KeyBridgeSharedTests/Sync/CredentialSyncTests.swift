@@ -109,6 +109,23 @@ final class CredentialSyncTests: XCTestCase {
         }
     }
 
+    func testDaemonFileVaultFailureAfterODStopsCoordinatorWithoutReplay() async throws {
+        let fixture = SyncFixture()
+        try await withFileVaultFailureClient { client in
+            let coordinator = CredentialSyncCoordinator(detector: .init(verifier: fixture), updater: client,
+                                                        keychain: fixture, fileVault: fixture)
+            var a: [UInt8] = [1, 2, 3], b = [UInt8](repeating: 4, count: 128)
+            let old = try SecureBuffer(consuming: &a), new = try SecureBuffer(consuming: &b)
+            let result = await coordinator.synchronize(username: "alice", newPassword: new, oldPassword: old)
+            XCTAssertEqual(result.odStatus, .outcomeUnknown(.outcomeUnknown))
+            XCTAssertEqual(result.keychainStatus, .notAttempted)
+            XCTAssertEqual(result.fileVaultStatus, .notAttempted)
+            XCTAssertTrue(result.shouldPromptOnNextColdBoot)
+            XCTAssertEqual(fixture.calls, [.probe])
+            XCTAssertTrue(wiped(old) && wiped(new))
+        }
+    }
+
     func testKeychainFailureDoesNotResetOrRollback() async throws {
         let fixture = SyncFixture(keychainFailure: .changeFailed)
         let result = try await fixture.run(policy: .allowArchiveAndRebuild)

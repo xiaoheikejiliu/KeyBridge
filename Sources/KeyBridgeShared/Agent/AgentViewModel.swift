@@ -87,7 +87,7 @@ public final class AgentViewModel: ObservableObject {
             guard let request = self?.nextHealthRequest() else { self?.reportTask = nil; return }
             // 等待 XPC 时不持有模型；窗口/会话销毁可立即取消挂起的请求。
             do { try await request.service.reportAgentHealth(request.report); self?.delivered = request.report }
-            catch { /* 失败不标记已投递；下次状态更新时可重新上报。 */ }
+            catch { self?.delivered = nil } // 回复失败时，磁盘可能已不再是上一次确认的快照。
             guard let self else { return }
             reportTask = nil
             if !stopped, (try? state.healthReport(network: networkMode)) != request.report { scheduleHealthReport() }
