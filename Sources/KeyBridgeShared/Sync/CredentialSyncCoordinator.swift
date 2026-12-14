@@ -1,6 +1,10 @@
+public enum CredentialSyncMode: Sendable {
+    case normal, repairKeychainAndFileVault, repairFileVaultOnly
+}
+
 public enum ODStatus: Sendable, Equatable {
     case notAttempted, inSync, localAccountMissing, indeterminate, oldPasswordRequired
-    case busy, cancelled, invalidInput, bufferUnavailable, rejected, updated
+    case busy, cancelled, invalidInput, bufferUnavailable, rejected, updated, repairRequiresInSync
     /// 只允许后续独立核对，不得据此重放写请求。
     case outcomeUnknown(LocalUpdateError)
 }
@@ -28,6 +32,8 @@ public struct CredentialSyncResult: Sendable, Equatable {
         case .membershipVerified, .refreshedAndVerified: return .membershipOnly
         default:
             switch odStatus {
+            case .inSync where keychainStatus != .notAttempted || fileVaultStatus != .notAttempted:
+                return .lastSyncedPasswordMayBeRequired
             case .updated, .outcomeUnknown: return .lastSyncedPasswordMayBeRequired
             default: return .notChecked
             }
@@ -46,9 +52,9 @@ public struct CredentialSyncResult: Sendable, Equatable {
 
     fileprivate var event: KeyBridgeLog.Event {
         switch odStatus {
-        case .inSync: return .succeeded
+        case .inSync where keychainStatus == .notAttempted && fileVaultStatus == .notAttempted: return .succeeded
         case .outcomeUnknown(.timedOut): return .timedOut
-        case .updated:
+        case .updated, .inSync:
             switch fileVaultStatus {
             case .disabled, .membershipVerified, .refreshedAndVerified: return .updated
             default: return .failed
@@ -81,34 +87,50 @@ public actor CredentialSyncCoordinator {
 
     /// 仅在 AD 验证通过后调用；消耗所有输入。nil 表示待询问旧口令，不等于用户同意归档。
     /// forgottenKeychainPassword 需用户明确选择，并受独立策略约束；这不授予 OD 重置权。
+    /// 显式续补仅在新口令已通过本地验证时继续，绝不提交 OD 写入。钥匙串已成功时仅复核 FileVault。
     public func synchronize(username: String, newPassword: SecureBuffer, oldPassword: SecureBuffer? = nil,
-                            forgottenKeychainPassword: Bool = false) async -> CredentialSyncResult {
+                            forgottenKeychainPassword: Bool = false, mode: CredentialSyncMode = .normal) async -> CredentialSyncResult {
         defer { newPassword.wipe(); oldPassword?.wipe() }
         KeyBridgeLog.record(.started, category: .sync)
         let result = await perform(username: username, new: newPassword, old: oldPassword,
-                                   reset: forgottenKeychainPassword)
+                                   reset: forgottenKeychainPassword, mode: mode)
         KeyBridgeLog.record(result.event, category: .sync)
         return result
     }
 
-    private func perform(username: String, new: SecureBuffer, old: SecureBuffer?, reset: Bool) async -> CredentialSyncResult {
+    private func perform(username: String, new: SecureBuffer, old: SecureBuffer?, reset: Bool,
+                         mode: CredentialSyncMode) async -> CredentialSyncResult {
         guard !Task.isCancelled else { return .init(.cancelled) }
         guard new !== old, new.validSyncInput, old?.validSyncInput != false else { return .init(.invalidInput) }
         guard active.insert(username).inserted else { return .init(.busy) }
         defer { active.remove(username) }
         guard let probe = try? new.syncCopy() else { return .init(.bufferUnavailable) }
         switch detector.detect(username: username, newPassword: probe) {
-        case .inSync: return .init(.inSync)
+        case .inSync:
+            switch mode {
+            case .normal: return .init(.inSync)
+            case .repairFileVaultOnly:
+                new.wipe(); old?.wipe()
+                guard !Task.isCancelled else { return .init(.cancelled) }
+                return .init(.inSync, .notAttempted, fileVault.verifyAndPlan(username: username))
+            case .repairKeychainAndFileVault: break
+            }
         case .localAccountMissing: return .init(.localAccountMissing) // M08 JIT
         case .indeterminate: return .init(.indeterminate)
-        case .drifted: break
+        case .drifted:
+            guard mode == .normal else { return .init(.repairRequiresInSync) }
         }
         // 在任何不可逆写入前处理策略拒绝和等待用户输入的分支。
         if reset && resetPolicy == .deny { return .init(.notAttempted, .resetDenied) }
         guard old != nil || reset else { return .init(.oldPasswordRequired) }
         guard !Task.isCancelled else { return .init(.cancelled) }
-        let od = await updateOnce(username: username, new: new, old: old)
-        guard od == .updated else { return .init(od) }
+        let od: ODStatus
+        if mode == .normal {
+            od = await updateOnce(username: username, new: new, old: old)
+            guard od == .updated else { return .init(od) }
+        } else {
+            od = .inSync
+        }
 
         // OD 已提交，不能反向改密。即使任务在成功回复后被取消，也先完成钥匙串步骤。
         let status: KeychainStatus
