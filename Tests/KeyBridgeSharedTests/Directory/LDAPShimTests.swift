@@ -5,7 +5,8 @@ final class LDAPShimTests: XCTestCase {
     func testOnlySingleSecureEndpointAndBoundedTimeout() {
         var session: OpaquePointer?
         for uri in ["ldap://127.0.0.1", "ldaps://", "ldaps://127.0.0.1:389", "ldaps://a:65536",
-                    "ldaps://a ldap://b", "ldaps://a,b", "ldaps://a/%20", "ldaps://user@host"] {
+                    "ldaps://a ldap://b", "ldaps://a,b", "ldaps://a/%20", "ldaps://user@host",
+                    "ldaps://a..test", "ldaps://-a.test", "ldaps://test-"] {
             XCTAssertNotEqual(kb_ldap_open(uri, 500, &session), 0)
             XCTAssertNil(session)
         }
@@ -14,6 +15,12 @@ final class LDAPShimTests: XCTestCase {
             XCTAssertNil(session)
         }
         kb_ldap_close(nil)
+    }
+
+    func testRootFallbackOnlyForMissingOrUnreadableContext() {
+        // LDAP 结果码：noSuchAttribute / noSuchObject / insufficientAccessRights。
+        for code: Int32 in [16, 32, 50] { XCTAssertTrue(kb_ldap_root_unavailable(code)) }
+        for code: Int32 in [-1, 3, 10, 49, 52] { XCTAssertFalse(kb_ldap_root_unavailable(code)) }
     }
 
     func testLoopbackRefusalReturnsWithinBudget() {

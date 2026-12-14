@@ -39,7 +39,7 @@ public struct SystemLDAPClient: LDAPClient {
                 try check()
                 let rootCode = kb_ldap_read_root(handle)
                 // RootDSE 不可见时可推导 DN；连接、TLS 或本地错误不得继续查询。
-                if rootCode < 0 { try Self.checkResult(rootCode) }
+                if !kb_ldap_root_unavailable(rootCode) { try Self.checkResult(rootCode) }
                 let context = rootCode == 0 ? try Self.value(handle, "defaultNamingContext", 0) : nil
                 guard let base = LDAPQuery.baseDN(defaultNamingContext: context, domain: domain) else {
                     try Self.checkResult(rootCode)
@@ -49,8 +49,11 @@ public struct SystemLDAPClient: LDAPClient {
                 try Self.checkResult(kb_ldap_read_user(handle, base, filter))
                 return try Self.decode { try Self.value(handle, $0, $1) }
             }
-        } catch KerberosError.timedOut { throw LDAPClientError.timedOut }
-          catch KerberosError.busy { throw LDAPClientError.busy }
+        } catch KerberosError.timedOut {
+            throw LDAPClientError.timedOut
+        } catch KerberosError.busy {
+            throw LDAPClientError.busy
+        }
     }
 
     private static func checkResult(_ code: Int32) throws {

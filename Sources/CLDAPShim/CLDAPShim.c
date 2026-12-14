@@ -52,7 +52,13 @@ static bool valid_endpoint(const char *uri) {
     if (!uri || strncmp(uri, prefix, sizeof(prefix) - 1)) return false;
     const char *host = uri + sizeof(prefix) - 1;
     size_t n = strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.");
-    if (!n || n > 253 || host[0] == '.' || host[n-1] == '.' || strstr(host, "..")) return false;
+    if (!n || n > 253) return false;
+    size_t start = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i != n && host[i] != '.') continue;
+        if (i == start || i - start > 63 || host[start] == '-' || host[i - 1] == '-') return false;
+        start = i + 1;
+    }
     if (!host[n]) return true;
     if (host[n] != ':') return false;
     const char *port = host + n + 1;
@@ -92,6 +98,9 @@ int kb_ldap_open(const char *uri, int timeout_ms, KBLDAPSession **out) {
 
 // 只用系统票据缓存；不允许 SASL 回调交互索取凭据。
 static int use_ticket(LDAP *ld, unsigned flags, void *defaults, void *interactions) {
+    (void)ld;
+    (void)flags;
+    (void)defaults;
     if (!interactions) return LDAP_PARAM_ERROR;
     for (sasl_interact_t *item = interactions; item->id != SASL_CB_LIST_END; ++item) {
         switch (item->id) {
@@ -135,7 +144,14 @@ static int search(KBLDAPSession *session, const char *base, const char *filter, 
             for (int i = root ? 0 : 1; i < (root ? 1 : attribute_count); ++i) {
                 struct berval **values = ldap_get_values_len(ld, entry, attributes[i]);
                 session->values[i] = values;
-                if (values) session->counts[i] = ldap_count_values_len(values);
+                if (!values) continue;
+                int n = ldap_count_values_len(values);
+                if (n < 0 || (n > 1 && strcmp(attributes[i], "memberOf") != 0)) {
+                    clear_values(session);
+                    rc = LDAP_DECODING_ERROR;
+                    break;
+                }
+                session->counts[i] = (size_t)n;
             }
         }
     }
@@ -145,6 +161,10 @@ static int search(KBLDAPSession *session, const char *base, const char *filter, 
 
 int kb_ldap_read_root(KBLDAPSession *session) {
     return search(session, "", "(objectClass=*)", true);
+}
+
+bool kb_ldap_root_unavailable(int code) {
+    return code == LDAP_NO_SUCH_ATTRIBUTE || code == LDAP_NO_SUCH_OBJECT || code == LDAP_INSUFFICIENT_ACCESS;
 }
 
 int kb_ldap_read_user(KBLDAPSession *session, const char *base_dn, const char *filter) {

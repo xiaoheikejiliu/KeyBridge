@@ -14,6 +14,8 @@ int kb_ldap_open(const char *uri, int timeout_ms, KBLDAPSession **out);
 void kb_ldap_close(KBLDAPSession *session);
 int kb_ldap_bind_gssapi(KBLDAPSession *session);
 int kb_ldap_read_root(KBLDAPSession *session);
+// 仅 RootDSE 缺失或无权读取时允许根据域名推导 base DN。
+bool kb_ldap_root_unavailable(int code);
 int kb_ldap_read_user(KBLDAPSession *session, const char *base_dn, const char *filter);
 
 // 仅返回最近一次成功读取的白名单属性。按长度读取非 NUL 终止的字节；
