@@ -5,9 +5,10 @@ import os
 private final class Policy: PreferencesReading {
     var days = [3, 1]
     var manual = true
+    var host = "dc.example.test"
     func read() -> PreferenceValues {
         PreferenceValues(values: ["adDomain": "example.test", "passwordExpiryWarningDays": days,
-                                  "allowManualSync": manual])
+                                  "allowManualSync": manual, "ldapsHost": host])
     }
 }
 
@@ -28,6 +29,13 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
     private let clock: SessionClock
     private var record: ADPasswordAttributes?
     private var reject = false
+    private var blocked: CheckedContinuation<Void, Never>?
+    private(set) var writes: [String] = []
+    var loginBlocked: Bool { blocked != nil }
+    func releaseLogin() {
+        blocked?.resume()
+        blocked = nil
+    }
 
     init(clock: SessionClock) {
         self.clock = clock
@@ -47,13 +55,20 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
         return .valid(expiresAt: clock.now().addingTimeInterval(7200))
     }
     func acquireTGT(principal: String, password: SecureBuffer) async throws {
+        if principal.hasPrefix("blocked@") {
+            // 模拟已提交、忽略取消且最终成功的原生请求。
+            await withCheckedContinuation { blocked = $0 }
+            return
+        }
         if reject { throw NSError(domain: "hidden-user hidden-credential", code: 1) }
     }
     func renewIfNeeded(threshold: TimeInterval) async throws -> Bool { false }
     func changePassword(principal: String, old: SecureBuffer, new: SecureBuffer) async throws {}
     func health() async throws -> DaemonHealth { .init(version: "hidden-user", isRoot: true) }
-    func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws {}
-    func changePassword(old: SecureBuffer, new: SecureBuffer) async throws {}
+    func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws {
+        writes.append("daemon")
+    }
+    func changePassword(old: SecureBuffer, new: SecureBuffer) async throws { writes.append("keychain") }
 }
 
 @MainActor
@@ -104,15 +119,79 @@ final class AgentViewModelTests: XCTestCase {
         XCTAssertFalse(String(reflecting: vm.state).contains("hidden-user"))
     }
 
+    private func input() throws -> SecureBuffer {
+        var bytes = Array("hidden-credential".utf8)
+        return try SecureBuffer(consuming: &bytes)
+    }
+
+    func testManualRevocationDuringLoginWithoutPollingStopsBothWrites() async throws {
+        let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+        let (vm, _) = model(session, clock, policy)
+        defer { vm.stop() }
+        let next = try input(), old = try input()
+        vm.submit(.manualSync, username: "blocked", config: vm.state.config, password: next, old: old)
+        try await eventually { await session.loginBlocked }
+        policy.manual = false // 不主动 reload，必须由写入前的实时探针发现。
+        await session.releaseLogin()
+        try await eventually { !vm.state.isBusy && old.withUnsafeBytes { $0.allSatisfy { $0 == 0 } } }
+        XCTAssertTrue(next.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+        XCTAssertFalse(vm.state.config.allowManualSync)
+        let writes = await session.writes
+        XCTAssertEqual(writes, [])
+        XCTAssertNil(vm.state.lastSyncAt)
+    }
+
+    func testLateLoginCannotReplaceNewResultOrMonitoredAccount() async throws {
+        let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+        let (vm, store) = model(session, clock, policy)
+        defer { vm.stop() }
+        try await eventually { vm.state.icon == .normal }
+        let stale = try input()
+        vm.submit(.login, username: "blocked", config: vm.state.config, password: stale)
+        try await eventually { await session.loginBlocked }
+        policy.manual = false
+        store.reload()
+        XCTAssertFalse(vm.state.isBusy)
+        await session.rejectLogin()
+        vm.submit(.login, username: "second", config: vm.state.config, password: try input())
+        try await eventually { await session.accounts.count == 2 && vm.state.lastResult == .authenticationFailed }
+        await session.releaseLogin()
+        try await eventually { stale.withUnsafeBytes { $0.allSatisfy { $0 == 0 } } }
+        vm.refresh()
+        try await eventually { await session.accounts.count >= 3 && vm.state.ticket != nil }
+        let accounts = await session.accounts
+        XCTAssertEqual(accounts, Array(repeating: "hidden-user", count: 3))
+        XCTAssertEqual(vm.state.lastResult, .authenticationFailed)
+    }
+
+    func testUnrelatedPolicyKeepsMonitorAndHistoryButNewEndpointRebuilds() async throws {
+        let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+        policy.days = [7, 3]
+        let (vm, store) = model(session, clock, policy)
+        defer { vm.stop() }
+        try await eventually { await session.reminders == [.threshold(days: 7)] }
+        policy.manual = false
+        store.reload()
+        XCTAssertEqual(vm.state.icon, .warning)
+        try await eventually { vm.state.ticket != nil }
+        let accounts = await session.accounts
+        XCTAssertEqual(accounts.count, 1)
+        XCTAssertFalse(clock.cancellations.contains(.seconds(3600)))
+        vm.refresh()
+        try await eventually { await session.accounts.count == 2 && vm.state.ticket != nil }
+        let reminders = await session.reminders
+        XCTAssertEqual(reminders, [.threshold(days: 7)])
+        policy.host = "other.example.test"
+        store.reload()
+        XCTAssertEqual(vm.state.icon, .unknown)
+        try await eventually { await session.reminders == [.threshold(days: 7), .threshold(days: 7)] }
+    }
+
     func testAccountChangeSyncTimestampPolicyRaceAndSanitizedErrors() async throws {
         let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
         let (vm, _) = model(session, clock, policy)
         defer { vm.stop() }
         try await eventually { vm.state.icon == .normal }
-        func input() throws -> SecureBuffer {
-            var bytes = Array("hidden-credential".utf8)
-            return try SecureBuffer(consuming: &bytes)
-        }
         let config = vm.state.config
         vm.submit(.manualSync, username: "second", config: config, password: try input(), old: try input())
         try await eventually { await session.accounts == ["hidden-user", "second"] }

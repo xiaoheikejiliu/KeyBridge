@@ -16,7 +16,19 @@ public final class AgentViewModel: ObservableObject {
     private var stopped = false
     private var subscriptions: [Task<Void, Never>] = []
     private var operation: Task<Void, Never>?
-    private var reminderHistory = ExpiryNotificationPlanner(thresholds: [])
+    private var generation: UInt64 = 0
+    private var expiryTask: Task<Void, Never>?
+    private var expiryClock: ExpiryRefreshClock?
+    private var expiryScope: ExpiryScope?
+
+    private struct ExpiryScope: Equatable {
+        let username: String
+        let domain: String?
+        let realm: String?
+        let host: String?
+        let port: Int
+        let thresholds: [Int]
+    }
 
     public init(store: ConfigStore, notifications: any NotificationDispatcher,
                 username: String = NSUserName(), clock: any RenewalClock = SystemRenewalClock(),
@@ -38,6 +50,7 @@ public final class AgentViewModel: ObservableObject {
 
     deinit {
         subscriptions.forEach { $0.cancel() }
+        expiryTask?.cancel()
         operation?.cancel()
     }
 
@@ -45,23 +58,32 @@ public final class AgentViewModel: ObservableObject {
         stopped = true
         store.stop()
         cancelSubscriptions()
-        operation?.cancel()
+        expiryTask?.cancel()
+        invalidateOperation()
     }
 
     public func refresh() {
         let previous = store.current
         store.reload()
-        if previous == store.current { monitor() }
+        if previous == store.current { monitor(refreshExpiry: true) }
+    }
+
+    private func invalidateOperation() {
+        guard let operation else { return }
+        generation += 1
+        operation.cancel()
+        self.operation = nil
+        state.isBusy = false
+        state.lastResult = .cancelled
     }
 
     private func apply(_ snapshot: ConfigSnapshot) {
-        if state.config.kerberosRealm != snapshot.config.kerberosRealm {
+        let previous = state.config
+        if previous.kerberosRealm != snapshot.config.kerberosRealm || previous.adDomain != snapshot.config.adDomain {
             resetSyncHistory()
         }
-        if state.config != snapshot.config { operation?.cancel() }
+        if previous != snapshot.config { invalidateOperation() }
         state.config = snapshot.config
-        state.configurationWarning = !snapshot.issues.isEmpty
-        reminderHistory = .init(thresholds: snapshot.config.passwordExpiryWarningDays)
         monitor()
     }
 
@@ -76,14 +98,14 @@ public final class AgentViewModel: ObservableObject {
         subscriptions.removeAll()
     }
 
-    private func monitor() {
+    private func monitor(refreshExpiry: Bool = false) {
+        guard !stopped, !state.isBusy else { return }
         cancelSubscriptions()
         state.ticket = nil
-        state.passwordStatus = .unknown
         state.daemonAvailable = nil
-        guard !stopped, !state.isBusy else { return }
         state.configurationWarning = !store.current.issues.isEmpty
         let config = state.config
+        monitorExpiry(config, refresh: refreshExpiry)
         let service = daemon(config)
         subscriptions.append(Task { [weak self] in
             let health = try? await service.health()
@@ -111,22 +133,35 @@ public final class AgentViewModel: ObservableObject {
                 }
             }
         })
+    }
+
+    private func monitorExpiry(_ config: KeyBridgeConfig, refresh: Bool) {
+        let scope = ExpiryScope(username: username, domain: config.adDomain, realm: config.kerberosRealm,
+                                host: config.ldapsHost, port: config.ldapsPort, thresholds: config.passwordExpiryWarningDays)
+        if scope == expiryScope, let expiryClock {
+            if refresh { expiryClock.refresh() }
+            return
+        }
+        expiryTask?.cancel()
+        expiryTask = nil
+        expiryClock = nil
+        expiryScope = scope
+        state.passwordStatus = .unknown
+        guard scope.realm != nil else { return }
         guard let ldap = try? directory(config) else {
             state.configurationWarning = true
             return
         }
-        let expiry = PasswordExpiryMonitor(username: username, config: config, client: ldap, clock: clock)
-        subscriptions.append(Task { [weak self, notifications] in
+        let wake = ExpiryRefreshClock(clock)
+        expiryClock = wake
+        let expiry = PasswordExpiryMonitor(username: username, config: config, client: ldap, clock: wake)
+        expiryTask = Task { [weak self, notifications] in
             for await update in expiry.updates() {
                 guard !Task.isCancelled, let self else { return }
                 state.passwordStatus = update.status
-                // 主动刷新会新建监视器；同账号的提醒历史跨刷新保留，避免重复通知。
-                if let reminder = update.reminder,
-                   reminderHistory.reminder(for: update.status, now: update.checkedAt) != nil {
-                    await notifications.dispatch(reminder)
-                }
+                if let reminder = update.reminder { await notifications.dispatch(reminder) }
             }
-        })
+        }
     }
 
     /// 窗口提交时移交缓冲区所有权。重新读取策略，不把已输入的凭据发往变更后的域。
@@ -145,6 +180,8 @@ public final class AgentViewModel: ObservableObject {
             return
         }
         cancelSubscriptions()
+        generation += 1
+        let token = generation
         state.isBusy = true
         state.lastResult = nil
         let workflow = AgentPasswordWorkflow(config: config, kerberos: client, daemon: daemon(config), keychain: keychain)
@@ -161,7 +198,9 @@ public final class AgentViewModel: ObservableObject {
                 password.wipe(); old?.wipe()
                 result = .invalidInput
             }
-            self?.finish(action, result: result, username: username, realm: realm)
+            // 原生操作可能忽略取消并迟到；不能清除新任务、覆盖结果或切换监视账号。
+            guard let self, token == generation else { return }
+            finish(action, result: result, username: username)
         }
     }
 
@@ -171,26 +210,22 @@ public final class AgentViewModel: ObservableObject {
         return store.current.config.allowManualSync
     }
 
-    private func finish(_ action: AgentAction, result: AgentPasswordResult, username: String, realm: String) {
+    private func finish(_ action: AgentAction, result: AgentPasswordResult, username: String) {
         operation = nil
         state.isBusy = false
-        state.lastResult = result
         KeyBridgeLog.record(result == .synced || result == .loggedIn ? .succeeded : .failed,
                             category: action == .login ? .agent : .sync)
-        if realm == state.config.kerberosRealm {
-            switch result {
-            case .loggedIn, .synced, .keychainNotUpdated, .localSyncUnconfirmed:
-                if self.username != username {
-                    self.username = username
-                    resetSyncHistory()
-                    state.lastResult = result
-                    reminderHistory = .init(thresholds: state.config.passwordExpiryWarningDays)
-                }
-            default: break
+        switch result {
+        case .loggedIn, .synced, .keychainNotUpdated, .localSyncUnconfirmed:
+            if self.username != username {
+                self.username = username
+                resetSyncHistory()
             }
-            if action != .login && self.username == username { state.lastSyncResult = result }
-            if result == .synced { state.lastSyncAt = clock.now() }
+        default: break
         }
-        monitor()
+        state.lastResult = result
+        if action != .login && self.username == username { state.lastSyncResult = result }
+        if result == .synced { state.lastSyncAt = clock.now() }
+        monitor(refreshExpiry: true)
     }
 }
