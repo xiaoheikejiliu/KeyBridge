@@ -30,14 +30,16 @@ public struct SystemLDAPClient: LDAPClient {
         let filter = try LDAPQuery.userFilter(username)
         do {
             return try await Self.lane.run(until: deadline) { check in
+                func remaining() throws -> Int32 {
+                    try check()
+                    return try Self.remainingMilliseconds(until: deadline)
+                }
                 var handle: OpaquePointer?
-                try Self.checkResult(kb_ldap_open(uri, max(1, Int32(timeout * 1000)), &handle))
+                try Self.checkResult(kb_ldap_open(uri, remaining(), &handle))
                 guard let handle else { throw LDAPClientError.notConfigured }
                 defer { kb_ldap_close(handle) }
-                try check()
-                try Self.checkResult(kb_ldap_bind_gssapi(handle))
-                try check()
-                let rootCode = kb_ldap_read_root(handle)
+                try Self.checkResult(kb_ldap_bind_gssapi(handle, remaining()))
+                let rootCode = try kb_ldap_read_root(handle, remaining())
                 // RootDSE 不可见时可推导 DN；连接、TLS 或本地错误不得继续查询。
                 if !kb_ldap_root_unavailable(rootCode) { try Self.checkResult(rootCode) }
                 let context = rootCode == 0 ? try Self.value(handle, "defaultNamingContext", 0) : nil
@@ -45,8 +47,7 @@ public struct SystemLDAPClient: LDAPClient {
                     try Self.checkResult(rootCode)
                     throw LDAPClientError.missingBaseDN
                 }
-                try check()
-                try Self.checkResult(kb_ldap_read_user(handle, base, filter))
+                try Self.checkResult(kb_ldap_read_user(handle, base, filter, remaining()))
                 return try Self.decode { try Self.value(handle, $0, $1) }
             }
         } catch KerberosError.timedOut {
@@ -56,8 +57,17 @@ public struct SystemLDAPClient: LDAPClient {
         }
     }
 
+    // 向下取整；不足一毫秒时直接结束，避免给库传入可能表示无限等待的零超时。
+    static func remainingMilliseconds(until deadline: DispatchTime, now: DispatchTime = .now()) throws -> Int32 {
+        guard now < deadline else { throw LDAPClientError.timedOut }
+        let ms = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
+        guard ms > 0 else { throw LDAPClientError.timedOut }
+        return Int32(min(ms, 5000))
+    }
+
     private static func checkResult(_ code: Int32) throws {
         guard code != 0 else { return }
+        if kb_ldap_is_timeout(code) { throw LDAPClientError.timedOut }
         let description = kb_ldap_error_string(code).map { String(cString: $0) } ?? "LDAP error"
         throw LDAPClientError.directory(code: code, description: description)
     }

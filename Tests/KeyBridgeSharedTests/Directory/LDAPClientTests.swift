@@ -40,6 +40,20 @@ final class LDAPClientTests: XCTestCase {
         XCTAssertThrowsError(try decode())
     }
 
+    func testBindAndSearchesShareOneMonotonicDeadline() throws {
+        let start = DispatchTime.now()
+        let deadline = start + .seconds(5)
+        func remaining(_ elapsed: Int) throws -> Int32 {
+            try SystemLDAPClient.remainingMilliseconds(until: deadline, now: start + .microseconds(elapsed))
+        }
+        XCTAssertEqual(try remaining(0), 5000)
+        XCTAssertEqual(try remaining(1_200_001), 3799)
+        XCTAssertEqual(try remaining(4_999_000), 1)
+        for elapsed in [4_999_001, 5_000_000, 5_200_000] {
+            XCTAssertThrowsError(try remaining(elapsed)) { XCTAssertEqual($0 as? LDAPClientError, .timedOut) }
+        }
+    }
+
     func testConfigurationAndLoopbackError() async throws {
         XCTAssertThrowsError(try SystemLDAPClient(config: .init()))
         let config = KeyBridgeConfig.parse(["ldapsHost": "127.0.0.1", "ldapsPort": 1, "networkTimeout": 1]).config

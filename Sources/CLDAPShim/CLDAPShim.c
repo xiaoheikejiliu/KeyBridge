@@ -1,5 +1,7 @@
 #include "CLDAPShim.h"
 #include <sys/time.h>
+#include <time.h>
+#include <stdint.h>
 #include <ldap.h>
 #include <sasl/sasl.h>
 #include <stdlib.h>
@@ -17,7 +19,7 @@ enum { attribute_count = sizeof(attributes) / sizeof(attributes[0]) - 1 };
 
 struct KBLDAPSession {
     LDAP *ld;
-    struct timeval timeout;
+    uint64_t deadline_ns;
     bool bound;
     struct berval **values[attribute_count];
     size_t counts[attribute_count];
@@ -74,6 +76,7 @@ int kb_ldap_open(const char *uri, int timeout_ms, KBLDAPSession **out) {
     if (!valid_endpoint(uri) || timeout_ms <= 0 || timeout_ms > 5000) return LDAP_PARAM_ERROR;
     KBLDAPSession *session = calloc(1, sizeof(*session));
     if (!session) return LDAP_NO_MEMORY;
+    session->deadline_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)timeout_ms * 1000000;
     int rc = ldap_initialize(&session->ld, uri);
     if (rc != LDAP_SUCCESS) {
         kb_ldap_close(session);
@@ -81,11 +84,8 @@ int kb_ldap_open(const char *uri, int timeout_ms, KBLDAPSession **out) {
     }
     LDAP *ld = session->ld;
     int version = LDAP_VERSION3, require = LDAP_OPT_X_TLS_DEMAND, client = 0;
-    session->timeout = (struct timeval){timeout_ms / 1000, (timeout_ms % 1000) * 1000};
     if (ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, &version) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_REFERRALS, LDAP_OPT_OFF) != LDAP_OPT_SUCCESS ||
-        ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &session->timeout) != LDAP_OPT_SUCCESS ||
-        ldap_set_option(ld, LDAP_OPT_TIMEOUT, &session->timeout) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_X_SASL_NOCANON, LDAP_OPT_ON) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_X_TLS_REQUIRE_CERT, &require) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_X_TLS_NEWCTX, &client) != LDAP_OPT_SUCCESS) {
@@ -116,25 +116,48 @@ static int use_ticket(LDAP *ld, unsigned flags, void *defaults, void *interactio
     return LDAP_SUCCESS;
 }
 
-int kb_ldap_bind_gssapi(KBLDAPSession *session) {
-    if (!session) return LDAP_PARAM_ERROR;
+bool kb_ldap_is_timeout(int code) {
+    return code == LDAP_TIMEOUT || code == LDAP_TIMELIMIT_EXCEEDED;
+}
+
+// 即使调用方误传了完整预算，也不得延长打开会话时设置的截止时间。
+static int prepare(KBLDAPSession *session, int remaining_ms, struct timeval *timeout) {
     clear_values(session);
-    int rc = ldap_sasl_interactive_bind_s(session->ld, NULL, "GSSAPI", NULL, NULL,
-                                          LDAP_SASL_QUIET, use_ticket, NULL);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (remaining_ms <= 0 || now >= session->deadline_ns) return LDAP_TIMEOUT;
+    uint64_t available_us = (session->deadline_ns - now) / 1000;
+    uint64_t us = (uint64_t)remaining_ms * 1000;
+    if (us > available_us) us = available_us;
+    if (!us) return LDAP_TIMEOUT;
+    *timeout = (struct timeval){(time_t)(us / 1000000), (suseconds_t)(us % 1000000)};
+    if (ldap_set_option(session->ld, LDAP_OPT_NETWORK_TIMEOUT, timeout) != LDAP_OPT_SUCCESS ||
+        ldap_set_option(session->ld, LDAP_OPT_TIMEOUT, timeout) != LDAP_OPT_SUCCESS) return LDAP_LOCAL_ERROR;
+    return LDAP_SUCCESS;
+}
+
+int kb_ldap_bind_gssapi(KBLDAPSession *session, int remaining_ms) {
+    if (!session) return LDAP_PARAM_ERROR;
+    session->bound = false;
+    struct timeval timeout;
+    int rc = prepare(session, remaining_ms, &timeout);
+    if (rc != LDAP_SUCCESS) return rc;
+    rc = ldap_sasl_interactive_bind_s(session->ld, NULL, "GSSAPI", NULL, NULL,
+                                      LDAP_SASL_QUIET, use_ticket, NULL);
     session->bound = rc == LDAP_SUCCESS;
     return rc;
 }
 
-static int search(KBLDAPSession *session, const char *base, const char *filter, bool root) {
-    if (!session || !session->bound) return LDAP_PARAM_ERROR;
-    clear_values(session);
-    if (!base || (!root && !*base) || !filter || !*filter) return LDAP_PARAM_ERROR;
+static int search(KBLDAPSession *session, const char *base, const char *filter, bool root, int remaining_ms) {
+    if (!session) return LDAP_PARAM_ERROR;
+    struct timeval timeout;
+    int rc = prepare(session, remaining_ms, &timeout);
+    if (rc != LDAP_SUCCESS) return rc;
+    if (!session->bound || !base || (!root && !*base) || !filter || !*filter) return LDAP_PARAM_ERROR;
     char *root_attrs[] = {attributes[0], NULL};
     LDAPMessage *result = NULL;
     LDAP *ld = session->ld;
-    struct timeval timeout = session->timeout;
-    int rc = ldap_search_ext_s(ld, base, root ? LDAP_SCOPE_BASE : LDAP_SCOPE_SUBTREE, filter,
-                               root ? root_attrs : attributes + 1, 0, NULL, NULL, &timeout, 2, &result);
+    rc = ldap_search_ext_s(ld, base, root ? LDAP_SCOPE_BASE : LDAP_SCOPE_SUBTREE, filter,
+                           root ? root_attrs : attributes + 1, 0, NULL, NULL, &timeout, 2, &result);
     if (rc == LDAP_SUCCESS) {
         int count = result ? ldap_count_entries(ld, result) : 0;
         LDAPMessage *entry = count == 1 ? ldap_first_entry(ld, result) : NULL;
@@ -159,16 +182,16 @@ static int search(KBLDAPSession *session, const char *base, const char *filter, 
     return rc;
 }
 
-int kb_ldap_read_root(KBLDAPSession *session) {
-    return search(session, "", "(objectClass=*)", true);
+int kb_ldap_read_root(KBLDAPSession *session, int remaining_ms) {
+    return search(session, "", "(objectClass=*)", true, remaining_ms);
 }
 
 bool kb_ldap_root_unavailable(int code) {
     return code == LDAP_NO_SUCH_ATTRIBUTE || code == LDAP_NO_SUCH_OBJECT || code == LDAP_INSUFFICIENT_ACCESS;
 }
 
-int kb_ldap_read_user(KBLDAPSession *session, const char *base_dn, const char *filter) {
-    return search(session, base_dn, filter, false);
+int kb_ldap_read_user(KBLDAPSession *session, const char *base_dn, const char *filter, int remaining_ms) {
+    return search(session, base_dn, filter, false, remaining_ms);
 }
 
 const char *kb_ldap_value(KBLDAPSession *session, const char *attribute, size_t index, size_t *length) {
