@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadScope</key><string>System</string>
+  <key>PayloadIdentifier</key><string>com.keybridge.example.deployment</string>
+  <key>PayloadUUID</key><string>C58EE744-725A-4CE2-BA31-B124CE703225</string>
+  <key>PayloadDisplayName</key><string>KeyBridge 隐私权限和后台服务示例</string>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key><string>com.apple.TCC.configuration-profile-policy</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.keybridge.example.deployment.pppc</string>
+      <key>PayloadUUID</key><string>3D174670-7F9C-4F3A-A443-3558593AB8B1</string>
+      <key>PayloadDisplayName</key><string>KeyBridge PPPC</string>
+      <key>Services</key>
+      <dict>
+        <!-- 默认不授予完全磁盘访问。仅当实测启用的同步/迁移流程需要时，
+             在试点策略中单独审批并调整相应条目；菜单栏 Agent 不需要此权限。
+             Deny 优先于其他 PPPC 的 Allow，须替换本策略而非叠加。 -->
+        <key>SystemPolicyAllFiles</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>com.keybridge.agent</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "com.keybridge.agent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "HX9QCZ9RCK"</string>
+            <key>Authorization</key><string>Deny</string>
+          </dict>
+          <dict>
+            <key>Identifier</key><string>/Library/PrivilegedHelperTools/com.keybridge.daemon</string>
+            <key>IdentifierType</key><string>path</string>
+            <key>CodeRequirement</key><string>identifier "com.keybridge.daemon" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "HX9QCZ9RCK"</string>
+            <key>Authorization</key><string>Deny</string>
+          </dict>
+          <dict>
+            <key>Identifier</key><string>/usr/local/bin/keybridge-migrate</string>
+            <key>IdentifierType</key><string>path</string>
+            <key>CodeRequirement</key><string>identifier "com.keybridge.migrator" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "HX9QCZ9RCK"</string>
+            <key>Authorization</key><string>Deny</string>
+          </dict>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>PayloadType</key><string>com.apple.servicemanagement</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>com.keybridge.example.deployment.background</string>
+      <key>PayloadUUID</key><string>66E42D19-D5FF-44AA-9ABD-8D83BA68D222</string>
+      <key>PayloadDisplayName</key><string>KeyBridge 后台服务 (macOS 13+)</string>
+      <!-- 使用单条 TeamIdentifier 规则；作用于该团队签名的后台项，不限于 KeyBridge 标签。 -->
+      <key>Rules</key>
+      <array>
+        <dict>
+          <key>RuleType</key><string>TeamIdentifier</string>
+          <key>RuleValue</key><string>HX9QCZ9RCK</string>
+        </dict>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

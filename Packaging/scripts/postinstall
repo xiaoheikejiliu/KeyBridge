@@ -1,0 +1,19 @@
+#!/bin/bash
+# 只加固包内已知入口，不递归修改系统父目录；不启动服务、不修改 AuthDB。
+set -euo pipefail
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+source "$(dirname -- "$0")/payload-paths.sh"
+require_live_install "$@"
+for path in "${bundle_dirs[@]}"; do
+    check_path d "$path"
+    [[ -d $path ]] || fail "缺少目录：$path"
+done
+for path in "${executables[@]}" "${plists[@]}"; do
+    check_path f "$path"
+    [[ -f $path ]] || fail "缺少文件：$path"
+done
+plutil -lint -- "${plists[@]}"
+chown -h root:wheel "${bundle_dirs[@]}" "${executables[@]}" "${plists[@]}"
+chmod 0755 "${bundle_dirs[@]}" "${executables[@]}"
+chmod 0644 "${plists[@]}"
