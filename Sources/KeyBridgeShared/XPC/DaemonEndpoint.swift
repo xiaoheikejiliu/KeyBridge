@@ -1,21 +1,25 @@
 import Foundation
 import os
-@_spi(Daemon) import KeyBridgeShared
 
-final class DaemonEndpoint: NSObject, KeyBridgeDaemonXPC {
+@_spi(Daemon) public final class DaemonEndpoint: NSObject, KeyBridgeDaemonXPC, Sendable {
     private let status: Data
     private let accounts: any LocalAccountService
     private static let audit = Logger(subsystem: "com.keybridge.daemon", category: "xpc")
+
+    public convenience init(version: String) throws {
+        try self.init(health: DaemonHealth(version: version, isRoot: geteuid() == 0),
+                      accounts: OpenDirectoryLocalAccountService())
+    }
 
     init(health: DaemonHealth, accounts: any LocalAccountService) throws {
         self.status = try JSONEncoder().encode(health)
         self.accounts = accounts
     }
 
-    func ping(withReply reply: @escaping (Data) -> Void) { reply(status) }
-    func health(withReply reply: @escaping (Data) -> Void) { reply(status) }
+    public func ping(withReply reply: @escaping (Data) -> Void) { reply(status) }
+    public func health(withReply reply: @escaping (Data) -> Void) { reply(status) }
 
-    func syncLocalPassword(username: String, oldPassword: consuming Data, newPassword: consuming Data,
+    public func syncLocalPassword(username: String, oldPassword: consuming Data, newPassword: consuming Data,
                            withReply reply: @escaping (Data?) -> Void) {
         do {
             try change(username: username, old: consume oldPassword, new: consume newPassword)

@@ -1,5 +1,4 @@
 import Foundation
-import KeyBridgeShared
 import os
 
 /// 全部连接共用。按本地 UID 的滑动窗口计数；同一账号最多一个在途操作，

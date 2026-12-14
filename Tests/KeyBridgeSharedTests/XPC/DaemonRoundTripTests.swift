@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import os
-@testable import KeyBridgeShared
+@_spi(Daemon) @testable import KeyBridgeShared
 
 private final class MockAccounts: LocalAccountService {
     let captured = OSAllocatedUnfairLock(initialState: [SecureBuffer]())

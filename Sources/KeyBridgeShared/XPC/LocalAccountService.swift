@@ -1,6 +1,5 @@
 import Foundation
 import OpenDirectory
-@_spi(Daemon) import KeyBridgeShared
 
 protocol LocalAccountService: Sendable {
     func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws

@@ -1,20 +1,18 @@
 import Foundation
-import KeyBridgeShared
+@_spi(Daemon) import KeyBridgeShared
 
 private final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
-    private let accounts = OpenDirectoryLocalAccountService()
-    private let health: DaemonHealth
+    private let endpoint: DaemonEndpoint
     private let requirement: String
 
     init(version: String) throws {
-        health = DaemonHealth(version: version, isRoot: geteuid() == 0)
+        endpoint = try DaemonEndpoint(version: version)
         requirement = try XPCCodeSigningRequirement.clients
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         // 系统按每条入站消息的 audit token 检查签名，不缓存 PID 或自行查找进程。
         connection.setCodeSigningRequirement(requirement)
-        guard let endpoint = try? DaemonEndpoint(health: health, accounts: accounts) else { return false }
         connection.exportedInterface = NSXPCInterface(with: KeyBridgeDaemonXPC.self)
         connection.exportedObject = endpoint
         connection.activate()
@@ -44,5 +42,5 @@ do {
     KeyBridgeLog.record(.started, category: .xpc)
     withExtendedLifetime((listener, delegate)) { dispatchMain() }
 } catch {
-    fail("KeyBridgeDaemon 签名需求无效")
+    fail("KeyBridgeDaemon 初始化失败")
 }

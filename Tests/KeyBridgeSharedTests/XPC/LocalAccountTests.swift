@@ -2,9 +2,8 @@ import Foundation
 import OpenDirectory
 import XCTest
 import os
-import KeyBridgeShared
+@testable import KeyBridgeShared
 
-// 相对符号链接让 SwiftPM 测试编译 Daemon 的真实策略代码（不含 main.swift）。
 final class LocalAccountTests: XCTestCase {
     func testShortNames() throws {
         for name in ["amy", "Alice.X-2_u", "42", String(repeating: "z", count: 64)] {
