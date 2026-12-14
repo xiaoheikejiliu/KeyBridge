@@ -17,20 +17,27 @@ public struct AuthDBPolicy: Sendable {
 
     /// 只允许本插件的单个机制名，配置不能改变插件或附加 privileged 等标志。
     public init(mechanism: String, insertBefore: Anchor = .login) throws {
-        let name = mechanism.dropFirst("KeyBridgeAuth:".count)
-        guard mechanism.hasPrefix("KeyBridgeAuth:"), (1...64).contains(name.count),
-              name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
+        guard mechanism == Self.standard.mechanism else {
             throw AuthDBRuleError.invalidPolicy
         }
         self.init(validated: mechanism, before: insertBefore)
     }
 
     fileprivate func insertionIndex(in chain: [String]) throws -> Int {
-        let matches = chain.indices.filter {
-            chain[$0] == insertBefore.rawValue || chain[$0] == insertBefore.rawValue + ",privileged"
+        func position(_ anchor: Anchor) throws -> Int {
+            let matches = chain.indices.filter {
+                chain[$0].prefix { $0 != "," }.trimmingCharacters(in: .whitespaces) == anchor.rawValue
+            }
+            guard matches.count == 1, let index = matches.first,
+                  chain[index] == anchor.rawValue || chain[index] == anchor.rawValue + ",privileged" else {
+                throw AuthDBRuleError.unsafeAnchor
+            }
+            return index
         }
-        guard matches.count == 1, let index = matches.first else { throw AuthDBRuleError.unsafeAnchor }
-        return index
+        let login = try position(.login)
+        let authenticate = try position(.authenticate)
+        guard login < authenticate else { throw AuthDBRuleError.unsafeAnchor }
+        return insertBefore == .login ? login : authenticate
     }
 }
 

@@ -59,7 +59,7 @@ final class AuthDBRuleTests: XCTestCase {
             XCTAssertEqual(plan.drift, drift)
             XCTAssertEqual(plan.target.mechanisms, F.healthy)
         }
-        let custom = try AuthDBPolicy(mechanism: "KeyBridgeAuth:verify", insertBefore: .authenticate)
+        let custom = try AuthDBPolicy(mechanism: F.plugin, insertBefore: .authenticate)
         let plan = try AuthDBPlanner.planRepair(current: AuthDBRuleParser.parse(F.xml(F.healthy)), expected: custom)
         var wanted = F.native
         wanted.insert(custom.mechanism, at: 2)
@@ -67,10 +67,14 @@ final class AuthDBRuleTests: XCTestCase {
     }
 
     func testInvalidPolicyAndUnsafeAnchors() throws {
-        for value in ["", "other:login", "KeyBridgeAuth:", "KeyBridgeAuth:x,privileged", "KeyBridgeAuth:x:y"] {
+        for value in ["", "other:login", "KeyBridgeAuth:", "KeyBridgeAuth:x,privileged", "KeyBridgeAuth:x:y",
+                      "KeyBridgeAuth:login,privileged", "KeyBridgeAuth:apply", "KeyBridgeAuth:verify"] {
             XCTAssertThrowsError(try AuthDBPolicy(mechanism: value))
         }
-        for chain in [[F.plugin], F.native + ["loginwindow:login"]] {
+        let unsafe = [[F.plugin], F.native + ["loginwindow:login"], F.native + ["builtin:authenticate"],
+                      ["loginwindow:login"], ["builtin:authenticate"], Array(F.native.reversed()),
+                      F.native + ["builtin:authenticate,other"], F.native + ["loginwindow:login,privileged"]]
+        for chain in unsafe {
             let rule = try AuthDBRuleParser.parse(F.xml(chain))
             XCTAssertThrowsError(try AuthDBPlanner.planRepair(current: rule, expected: .standard)) {
                 XCTAssertEqual($0 as? AuthDBRuleError, .unsafeAnchor)
