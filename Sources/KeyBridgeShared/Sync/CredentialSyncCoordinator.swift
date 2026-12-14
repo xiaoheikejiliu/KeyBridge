@@ -1,3 +1,16 @@
+import Foundation
+
+/// 改密后的核验必须以提交记录为基准，不能使用按用户名自举身份的单阶段入口。
+public protocol GUIDBoundFileVaultVerifier: FileVaultTokenVerifier {
+    func verifyBinding(username: String, originalGUID: UUID?) -> FileVaultStatus
+}
+
+extension SystemFileVaultVerifier: GUIDBoundFileVaultVerifier {
+    public func verifyBinding(username: String, originalGUID: UUID?) -> FileVaultStatus {
+        verifyAndPlan(username: username, expectedGUID: originalGUID)
+    }
+}
+
 public enum CredentialSyncMode: Sendable {
     case normal, repairKeychainAndFileVault, repairFileVaultOnly
 }
@@ -125,11 +138,13 @@ public actor CredentialSyncCoordinator {
         guard old != nil || reset else { return .init(.oldPasswordRequired) }
         guard !Task.isCancelled else { return .init(.cancelled) }
         let od: ODStatus
+        let originalGUID: UUID?
         if mode == .normal {
-            od = await updateOnce(username: username, new: new, old: old)
+            (od, originalGUID) = await updateOnce(username: username, new: new, old: old)
             guard od == .updated else { return .init(od) }
         } else {
             od = .inSync
+            originalGUID = nil
         }
 
         // OD 已提交，不能反向改密。即使任务在成功回复后被取消，也先完成钥匙串步骤。
@@ -145,10 +160,19 @@ public actor CredentialSyncCoordinator {
                 status = .reencrypted
             } else { return .init(od, .failed(.invalidInput)) }
         } catch { return .init(od, .failed(error)) }
-        return .init(od, status, fileVault.verifyAndPlan(username: username))
+        // 显式续补没有执行 OD 写入；仅在新密码通过本地核验后走独立检查。
+        if mode != .normal { return .init(od, status, fileVault.verifyAndPlan(username: username)) }
+        guard let verifier = fileVault as? any GUIDBoundFileVaultVerifier else {
+            return .init(od, status, .identityUnknown)
+        }
+        let vault = verifier.verifyBinding(username: username, originalGUID: originalGUID)
+        if originalGUID == nil && (vault == .membershipVerified || vault == .refreshedAndVerified) {
+            return .init(od, status, .identityUnknown)
+        }
+        return .init(od, status, vault)
     }
 
-    private func updateOnce(username: String, new: SecureBuffer, old: SecureBuffer?) async -> ODStatus {
+    private func updateOnce(username: String, new: SecureBuffer, old: SecureBuffer?) async -> (ODStatus, UUID?) {
         // XPC 会消耗两份口令；适配器即便抛错或没有履行清零契约，也不能泄漏副本。
         do {
             let next = try new.syncCopy()
@@ -156,16 +180,16 @@ public actor CredentialSyncCoordinator {
             let previous = try old?.syncCopy()
             defer { previous?.wipe() }
             do {
-                try await updater.update(username: username, oldPassword: previous, newPassword: next)
-                return .updated
+                let guid = try await updater.update(username: username, oldPassword: previous, newPassword: next)
+                return (.updated, guid)
             } catch {
                 switch error {
-                case .oldPasswordRequired: return .oldPasswordRequired
-                case .rejected: return .rejected
-                case .timedOut, .disconnected, .outcomeUnknown: return .outcomeUnknown(error)
+                case .oldPasswordRequired: return (.oldPasswordRequired, nil)
+                case .rejected: return (.rejected, nil)
+                case .timedOut, .disconnected, .outcomeUnknown: return (.outcomeUnknown(error), nil)
                 }
             }
-        } catch { return .bufferUnavailable }
+        } catch { return (.bufferUnavailable, nil) }
     }
 }
 

@@ -22,6 +22,7 @@ final class LoginFixture: Sendable {
         continuation?.resume()
     }
     let username = "sampleuser"
+    let accountGUID = UUID()
     let audit = AuditCollector(sink: SilentSink())
     private struct SilentSink: AuditSink { func record(_ event: AuditEvent) {} }
     private let trace = OSAllocatedUnfairLock(initialState: [String]())
@@ -172,9 +173,9 @@ extension LoginFixture: KerberosClient, LDAPClient, LocalPasswordVerifier {
     }
 }
 
-extension LoginFixture: LoginLocalUpdater, KeychainSyncAdapter, FileVaultTokenVerifier {
+extension LoginFixture: LoginLocalUpdater, KeychainSyncAdapter, GUIDBoundFileVaultVerifier {
     func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer,
-                window: LoginWriteWindow) async throws(LocalUpdateError) {
+                window: LoginWriteWindow) async throws(LocalUpdateError) -> UUID? {
         XCTAssertEqual(window.deadline, probeDeadline)
         if let oldPassword { track(oldPassword) }
         track(newPassword)
@@ -187,6 +188,7 @@ extension LoginFixture: LoginLocalUpdater, KeychainSyncAdapter, FileVaultTokenVe
         guard (try? window.check()) != nil else { mark("expired"); throw .timedOut }
         mark("od")
         if scenario == .syncFailure { throw .disconnected }
+        return accountGUID
     }
     func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
         mark("keychain")
@@ -194,7 +196,12 @@ extension LoginFixture: LoginLocalUpdater, KeychainSyncAdapter, FileVaultTokenVe
         XCTAssertTrue(newPassword.withUnsafeBytes { $0.elementsEqual("synthetic-domain".utf8) })
     }
     func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) { mark("archive") }
-    func verifyAndPlan(username: String) -> FileVaultStatus { mark("vault"); return .membershipVerified }
+    func verifyBinding(username: String, originalGUID: UUID?) -> FileVaultStatus {
+        XCTAssertEqual(originalGUID, accountGUID)
+        mark("vault")
+        return originalGUID == accountGUID ? .membershipVerified : .identityUnknown
+    }
+    func verifyAndPlan(username: String) -> FileVaultStatus { XCTFail("缺少原身份"); return .identityUnknown }
 }
 
 extension LoginFixture: JITCommandRunner, JITDirectory {
