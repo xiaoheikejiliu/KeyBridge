@@ -35,6 +35,19 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         defer { oldPassword.wipe(); newPassword.wipe() }
         guard oldPassword !== newPassword, oldPassword.validSyncInput, newPassword.validSyncInput else { throw .invalidInput }
         let (directory, parent, original) = try login(username)
+        try Self.reencryptOpened(directory: directory, parent: parent, original: original,
+                                 oldPassword: oldPassword, newPassword: newPassword)
+    }
+
+    public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
+        defer { newPassword.wipe() }
+        guard newPassword.validSyncInput else { throw .invalidInput }
+        let (directory, parent, original) = try login(username)
+        try Self.archiveAndRebuildOpened(directory: directory, parent: parent, original: original, newPassword: newPassword)
+    }
+
+    fileprivate static func reencryptOpened(directory: KeychainDirectory, parent: String, original: stat,
+                                            oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
         let path = parent + "/" + KeychainDirectory.login
         // 此符号在 Security.framework 导出但部分 SDK 不声明；缺失时明确失败，不用命令行替代。
         typealias Change = @convention(c) (SecKeychain, UInt32, UnsafeRawPointer?, UInt32, UnsafeRawPointer?) -> OSStatus
@@ -56,10 +69,8 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         guard status == errSecSuccess else { throw .changeFailed }
     }
 
-    public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
-        defer { newPassword.wipe() }
-        guard newPassword.validSyncInput else { throw .invalidInput }
-        let (directory, parent, original) = try login(username)
+    fileprivate static func archiveAndRebuildOpened(directory: KeychainDirectory, parent: String, original: stat,
+                                                    newPassword: SecureBuffer) throws(KeychainSyncError) {
         let name = KeychainDirectory.login
         let path = parent + "/" + name
         try Self.archive(path: name, moveExclusive: { directory.move($0, $1, original: original) }) {
@@ -83,5 +94,62 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
             if moveExclusive(archive, path) { throw .rebuildFailedOriginalRestored }
             throw .rebuildFailedArchiveRetained
         }
+    }
+}
+
+/// 供 root authorizationhost 使用：在单线程临时切换至目标用户 (uid, gid) 后操作其登录钥匙串，
+/// 避免创建 root 属主钥匙串或影响进程内其他线程；退出时强制恢复线程凭据。
+public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
+    private let effectiveUID: @Sendable () -> uid_t
+    private let switchIdentity: @Sendable (uid_t, gid_t) -> Int32
+    private let restoreIdentity: @Sendable () -> Int32
+
+    // Darwin <sys/kauth.h>: KAUTH_UID_NONE / KAUTH_GID_NONE = (~0 - 100)，用于恢复线程默认凭据。
+    private static let kauthUIDNone: uid_t = ~uid_t(0) - 100
+    private static let kauthGIDNone: gid_t = ~gid_t(0) - 100
+
+    public init() {
+        self.init(effectiveUID: { geteuid() },
+                  switchIdentity: { pthread_setugid_np($0, $1) },
+                  restoreIdentity: { pthread_setugid_np(Self.kauthUIDNone, Self.kauthGIDNone) })
+    }
+
+    init(effectiveUID: @escaping @Sendable () -> uid_t,
+         switchIdentity: @escaping @Sendable (uid_t, gid_t) -> Int32,
+         restoreIdentity: @escaping @Sendable () -> Int32) {
+        self.effectiveUID = effectiveUID
+        self.switchIdentity = switchIdentity
+        self.restoreIdentity = restoreIdentity
+    }
+
+    public func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
+        defer { oldPassword.wipe(); newPassword.wipe() }
+        guard oldPassword !== newPassword, oldPassword.validSyncInput, newPassword.validSyncInput else { throw .invalidInput }
+        try withTargetUser(username) { (directory, parent, original) throws(KeychainSyncError) in
+            try LoginKeychainAdapter.reencryptOpened(directory: directory, parent: parent, original: original,
+                                                     oldPassword: oldPassword, newPassword: newPassword)
+        }
+    }
+
+    public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
+        defer { newPassword.wipe() }
+        guard newPassword.validSyncInput else { throw .invalidInput }
+        try withTargetUser(username) { (directory, parent, original) throws(KeychainSyncError) in
+            try LoginKeychainAdapter.archiveAndRebuildOpened(directory: directory, parent: parent, original: original,
+                                                             newPassword: newPassword)
+        }
+    }
+
+    private func withTargetUser(_ username: String,
+                                body: (KeychainDirectory, String, stat) throws(KeychainSyncError) -> Void) throws(KeychainSyncError) {
+        guard effectiveUID() == 0, let account = try? SyncAccount.lookup(username), account.uid >= 501, account.gid > 0 else {
+            throw .wrongUserContext
+        }
+        guard switchIdentity(account.uid, account.gid) == 0 else { throw .wrongUserContext }
+        defer { _ = restoreIdentity() }
+        let directory = try KeychainDirectory.openHome(account.home, owner: account.uid)
+        let parent = account.home + "/Library/Keychains"
+        guard directory.matches(parent), let info = directory.file(KeychainDirectory.login) else { throw .unsafePath }
+        try body(directory, parent, info)
     }
 }
