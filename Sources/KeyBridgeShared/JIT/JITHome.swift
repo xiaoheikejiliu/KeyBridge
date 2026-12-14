@@ -53,6 +53,7 @@ final class JITHome {
             try auth.requireSystemWrite()
             guard DispatchTime.now() < deadline else { throw JITWriteError.timedOut }
             guard renameatx_np(parent, auth.plan.shortName, parent, staging, UInt32(RENAME_EXCL)) == 0 else { throw JITWriteError.failed }
+            auth.publishedInode.withLock { $0 = nil }
         }
         guard let info = try entry(staging) else { return }
         guard info.st_uid == auth.plan.uid || info.st_uid == 0 else { throw JITWriteError.conflict }

@@ -6,10 +6,12 @@ private final class Trace: Sendable {
     private let events = OSAllocatedUnfairLock(initialState: [JITStep]())
     let failures: Set<JITStep>
     let pause: JITStep?
+    let failOnce: JITStep?
     let resume = DispatchSemaphore(value: 0)
     var steps: [JITStep] { events.withLock { $0 } }
 
-    init(failures: Set<JITStep> = [], pause: JITStep? = nil) {
+    init(failures: Set<JITStep> = [], pause: JITStep? = nil, failOnce: JITStep? = nil) {
+        self.failOnce = failOnce
         self.failures = failures
         self.pause = pause
     }
@@ -17,7 +19,9 @@ private final class Trace: Sendable {
     func visit(_ step: JITStep) throws {
         events.withLock { $0.append(step) }
         if pause == step { _ = resume.wait(timeout: .now() + 3) }
-        if failures.contains(step) { throw JITWriteError.failed }
+        if failures.contains(step) || (failOnce == step && steps.filter({ $0 == step }).count == 1) {
+            throw JITWriteError.failed
+        }
     }
 }
 
@@ -126,6 +130,14 @@ final class JITProvisionerTests: XCTestCase {
         XCTAssertEqual(result, .failed(step: .setPassword, timedOut: false, rollback: [
             .init(step: .removeHome, succeeded: false), .init(step: .deleteAccount, succeeded: true)]))
         XCTAssertEqual(trace.steps.last, .deleteAccount)
+    }
+
+    func testTransientDirectoryDeleteFailureIsRetried() async throws {
+        let trace = Trace(failures: [.initializeHome], failOnce: .deleteAccount)
+        let result = try await run(engine(trace), plan: standard, auth: .simulated(for: standard))
+        XCTAssertEqual(result, .failed(step: .initializeHome, timedOut: false, rollback: [
+            .init(step: .removeHome, succeeded: true), .init(step: .deleteAccount, succeeded: true)]))
+        XCTAssertEqual(trace.steps.suffix(2), [.deleteAccount, .deleteAccount])
     }
 
     func testSingleStepTimeoutStopsForwardWrites() async throws {

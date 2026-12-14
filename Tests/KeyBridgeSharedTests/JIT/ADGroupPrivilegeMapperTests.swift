@@ -9,7 +9,8 @@ final class ADGroupPrivilegeMapperTests: XCTestCase {
             let mapper = ADGroupPrivilegeMapper(adminGroups: [rule])
             XCTAssertEqual(mapper.role(memberOf: ["CN=Other", group]), .admin)
             for fake in ["CN=Not Mac Admins", "CN=Mac Admins2", "CN=Other,CN=Mac Admins", "CN=Mac Admins+OU=Other",
-                         #"CN=Mac Admins\,OU=Groups,DC=corp,DC=test"#, "OU=Mac Admins", "CN=Mac Admins,broken"] {
+                         #"CN=Mac Admins\,OU=Groups,DC=corp,DC=test"#, "OU=Mac Admins", "CN=Mac Admins,broken",
+                         #"CN=Mac Admins\20,OU=Groups,DC=corp,DC=test"#, #"CN=\ Mac Admins,OU=Groups,DC=corp,DC=test"#] {
                 XCTAssertEqual(mapper.role(memberOf: [fake]), .standard, fake)
             }
         }

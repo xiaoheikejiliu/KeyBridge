@@ -66,7 +66,10 @@ private struct Group: Hashable, Sendable {
                 guard ["cn", "ou", "dc", "o", "c"].contains(key) else { return nil }
                 input = input[input.index(after: separator)...]
             }
+            // 仅剥离语法空格。转义的边缘空格是名称的一部分，不能在解码后 trim。
+            while input.first == 32 { input.removeFirst() }
             var bytes = [UInt8]()
+            var contentEnd = 0
             while let byte = input.first, byte != 44 { // ,
                 input.removeFirst()
                 if byte == 92 { // backslash
@@ -80,10 +83,12 @@ private struct Group: Hashable, Sendable {
                     guard !"+\"<>;=".utf8.contains(byte) else { return nil }
                     bytes.append(byte)
                 }
+                if byte != 32 { contentEnd = bytes.count }
             }
-            guard let decoded = String(bytes: bytes, encoding: .utf8), decoded.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
-            let value = decoded.trimmingCharacters(in: .whitespaces).lowercased()
-            guard !value.isEmpty, !value.hasPrefix("#") else { return nil }
+            guard let decoded = String(bytes: bytes.prefix(contentEnd), encoding: .utf8),
+                  decoded.rangeOfCharacter(from: .controlCharacters) == nil,
+                  !decoded.trimmingCharacters(in: .whitespaces).isEmpty, !decoded.hasPrefix("#") else { return nil }
+            let value = decoded.lowercased()
             result.append(Component(key: key, value: value))
             if input.isEmpty { break }
             input.removeFirst()

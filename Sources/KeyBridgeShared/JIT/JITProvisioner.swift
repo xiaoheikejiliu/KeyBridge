@@ -150,8 +150,7 @@ public struct JITProvisioner: Sendable {
         // 如 OD 在看门狗释放调用方后才返回，仍在独占通道中补偿；不得与新建号并行。
         let now = DispatchTime.now()
         let limit = now < deadline ? min(deadline, now + 1) : now + 1
-        let succeeded: Bool
-        do {
+        func attempt() throws {
             try authorize(until: limit)
             switch step {
             case .removeAdmin:
@@ -162,8 +161,17 @@ public struct JITProvisioner: Sendable {
             case .deleteAccount: try directory.deleteAccount(auth, until: limit)
             default: throw JITWriteError.denied
             }
+        }
+        // 临时目录故障不应留下半成品；重试共用原截止时间，且仍需逐次复核 GUID/归属。
+        let succeeded: Bool
+        do {
+            try attempt()
             succeeded = true
-        } catch { succeeded = false }
+        } catch JITWriteError.conflict {
+            succeeded = false
+        } catch {
+            succeeded = (try? attempt()) != nil
+        }
         KeyBridgeLog.record(succeeded ? .updated : .failed, category: .jit)
         KeyBridgeLog.logger(.jit).notice("回滚步骤=\(step.rawValue, privacy: .public) 成功=\(succeeded, privacy: .public)")
         return JITRollback(step: step, succeeded: succeeded)
