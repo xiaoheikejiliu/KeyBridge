@@ -15,12 +15,21 @@ struct LoginWriteWindow: Sendable {
     }
 }
 
-/// 同一后端复用 M08 的独占写通道；每次提交只改变剩余预算，不重置通道。
+/// 同一后端复用全局独占写通道；每次提交只改变剩余预算，不重置通道。
 struct LoginJITBackend: Sendable {
+    static let sharedLane = JITWriteLane()
     let runner: any JITCommandRunner
     let directory: any JITDirectory
     let effectiveUID: @Sendable () -> uid_t
-    private let lane = JITWriteLane()
+    let lane: JITWriteLane
+
+    init(runner: any JITCommandRunner, directory: any JITDirectory,
+         effectiveUID: @escaping @Sendable () -> uid_t, lane: JITWriteLane = LoginJITBackend.sharedLane) {
+        self.runner = runner
+        self.directory = directory
+        self.effectiveUID = effectiveUID
+        self.lane = lane
+    }
 
     func provision(_ plan: JITAccountPlan, password: SecureBuffer, token: JITWriteAuthorization?,
                    window: LoginWriteWindow) async throws -> JITProvisionResult {

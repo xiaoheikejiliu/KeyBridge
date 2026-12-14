@@ -72,13 +72,14 @@ private final class SyncFixture: LocalPasswordVerifier, LocalPasswordUpdater, Ke
     }
 
     func run(hasOld: Bool = true, reset: Bool = false, policy: KeychainResetPolicy = .deny,
-             mode: CredentialSyncMode = .normal) async throws -> CredentialSyncResult {
+             mode: CredentialSyncMode = .normal, expectedGUID: UUID? = nil) async throws -> CredentialSyncResult {
         let old = hasOld ? try syncBuffer(66) : nil
         let new = try syncBuffer()
         let coordinator = CredentialSyncCoordinator(detector: .init(verifier: self), updater: self, keychain: self,
                                                     fileVault: self, resetPolicy: policy)
         let result = await coordinator.synchronize(username: "alice", newPassword: new, oldPassword: old,
-                                                   forgottenKeychainPassword: reset, mode: mode)
+                                                   forgottenKeychainPassword: reset, mode: mode,
+                                                   expectedGUID: expectedGUID)
         XCTAssertTrue(wiped(new))
         XCTAssertTrue(old.map(wiped) ?? true)
         XCTAssertTrue(allWiped)
@@ -203,14 +204,21 @@ final class CredentialSyncTests: XCTestCase {
 
     func testExplicitRepairAfterODDoesNotWriteOD() async throws {
         let fixture = SyncFixture(.inSync)
-        let repaired = try await fixture.run(mode: .repairKeychainAndFileVault)
+        let repaired = try await fixture.run(mode: .repairKeychainAndFileVault, expectedGUID: fixture.originalGUID)
         XCTAssertEqual(repaired.odStatus, .inSync)
         XCTAssertEqual(repaired.keychainStatus, .reencrypted)
         XCTAssertEqual(repaired.fileVaultStatus, .membershipVerified)
         XCTAssertEqual(fixture.calls, [.probe, .reencrypt, .fileVault])
 
+        // 显式续补缺失原 OD GUID 时绝不能自举当前账号返回 membershipVerified。
+        let missingGUID = SyncFixture(.inSync, originalGUID: nil)
+        let unverified = try await missingGUID.run(mode: .repairKeychainAndFileVault, expectedGUID: nil)
+        XCTAssertEqual(unverified.odStatus, .inSync)
+        XCTAssertEqual(unverified.keychainStatus, .reencrypted)
+        XCTAssertEqual(unverified.fileVaultStatus, .identityUnknown)
+
         let failed = SyncFixture(.inSync, keychainFailure: .changeFailed)
-        let partial = try await failed.run(mode: .repairKeychainAndFileVault)
+        let partial = try await failed.run(mode: .repairKeychainAndFileVault, expectedGUID: failed.originalGUID)
         XCTAssertEqual(partial.keychainStatus, .failed(.changeFailed))
         XCTAssertTrue(partial.shouldPromptOnNextColdBoot)
         XCTAssertEqual(failed.calls, [.probe, .reencrypt])
@@ -218,12 +226,16 @@ final class CredentialSyncTests: XCTestCase {
 
     func testFileVaultOnlyRepairSkipsBothCommittedSteps() async throws {
         let fixture = SyncFixture(.inSync, vault: .tokenUnknown)
-        let partial = try await fixture.run(hasOld: false, mode: .repairFileVaultOnly)
+        let partial = try await fixture.run(hasOld: false, mode: .repairFileVaultOnly, expectedGUID: fixture.originalGUID)
         XCTAssertEqual(partial.odStatus, .inSync)
         XCTAssertEqual(partial.keychainStatus, .notAttempted)
         XCTAssertEqual(partial.fileVaultStatus, .tokenUnknown)
         XCTAssertTrue(partial.shouldPromptOnNextColdBoot)
         XCTAssertEqual(fixture.calls, [.probe, .fileVault])
+
+        let noGUID = SyncFixture(.inSync, vault: .membershipVerified, originalGUID: nil)
+        let blocked = try await noGUID.run(hasOld: false, mode: .repairFileVaultOnly, expectedGUID: nil)
+        XCTAssertEqual(blocked.fileVaultStatus, .identityUnknown)
     }
 
     func testRepairCannotFallBackToODWriteOrImplicitArchive() async throws {

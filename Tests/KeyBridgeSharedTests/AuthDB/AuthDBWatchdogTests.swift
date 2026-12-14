@@ -116,6 +116,31 @@ final class AuthDBWatchdogTests: XCTestCase {
         XCTAssertEqual(runner.writes.withLock { $0 }, 2)
     }
 
+    func testRepairGateReverifiesFullManagedSnapshotAtWriteTime() async throws {
+        let liveSnapshot = OSAllocatedUnfairLock<ConfigSnapshot>(initialState: {
+            let parsed = KeyBridgeConfig.parse(["authDBRepairEnabled": true])
+            return .init(config: parsed.config, forcedKeys: [.authDBRepairEnabled], issues: parsed.issues)
+        }())
+        let gate = AuthDBRepairGate(
+            authorized: { true },
+            readManagedSnapshot: { liveSnapshot.withLock { $0 } },
+            effectiveUID: { 0 }
+        )
+        let runner = FakeConsole(gate: gate)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: try temporaryRoot(self).appendingPathComponent("fresh"))
+        // 先发布一份有效受管快照到缓存。
+        gate.update(liveSnapshot.withLock { $0 }, euid: 0)
+        // 两次轮询之间全量快照发生读取失败，但尚未回调 gate.update；真实写入点复核必须拒绝启动写入。
+        let broken = KeyBridgeConfig.parse([:], failedKeys: [.kdcOverrides])
+        liveSnapshot.withLock {
+            $0 = .init(config: broken.config, forcedKeys: [.authDBRepairEnabled], issues: broken.issues)
+        }
+        runner.simulateOTA()
+        let event = await watchdog.checkNow()
+        XCTAssertEqual(event.status, .writeDenied)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+    }
+
     func testBadSignatureOrPathBlocksBeforeAnyWriteEvenWhenChainHealthy() async throws {
         let root = try temporaryRoot(self)
         for fault in [SystemPluginSignatureVerifier.Failure.invalidSignature, .unsafeBundle] {

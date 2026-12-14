@@ -13,21 +13,22 @@ func matchesMechanism(_ identifier: UnsafePointer<CChar>) -> Int32 {
     return LoginMechanism(rawValue: name) == nil ? 0 : 1
 }
 
-/// 由 ARC 独占生命周期的机制句柄：不回指已释放的 C Mechanism 结构体，
-/// 锁内序列化 started/finished/destroyed 状态，确保 SetResult 最多提交一次且销毁后零引擎回调。
+/// 由 ARC 独占生命周期、全引擎回调串行受锁的机制句柄：
+/// - 所有 AuthorizationCallbacks 访问与 deactivate/destroy 共用同一把 NSLock；
+/// - 一旦 deactivate 或 destroy 将 engineActive 置为 false，绝不再发起任何引擎 I/O 或 SetResult；
+/// - 从 C AuthorizationValue 字节区直接复制到锁页 SecureBuffer，避免多余堆数组副本。
 private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
-    private struct State {
-        var started = false
-        var finished = false
-        var destroyed = false
-        var task: Task<Void, Never>?
-    }
-
     let mechanism: LoginMechanism
     let callbacksStorage: UnsafeMutablePointer<AuthorizationCallbacks>
     let engine: AuthorizationEngineRef
     let hasContextIO: Bool
-    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    private let engineLock = NSLock()
+    private var started = false
+    private var engineActive = true
+    private var resultCommitted = false
+    private var handoffWritten = false
+    private var task: Task<Void, Never>?
 
     init(mechanism: LoginMechanism, callbacks: AuthorizationCallbacks,
          engine: AuthorizationEngineRef, hasContextIO: Bool) {
@@ -44,16 +45,18 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
     }
 
     func invoke() {
-        let shouldStart = state.withLock { s -> Bool in
-            guard !s.started, !s.finished, !s.destroyed else { return false }
-            s.started = true
-            return true
+        engineLock.lock()
+        guard !started, engineActive, !resultCommitted else {
+            engineLock.unlock()
+            return
         }
-        guard shouldStart else { return }
-
-        // 最小 ABI 夹具（未提供上下文/Hint 回调）直接同步安全放行，避免无上下文时启动异步任务或 UI。
-        guard hasContextIO else {
-            setResult(.allow)
+        started = true
+        if !hasContextIO {
+            // 最小 ABI 夹具（未提供上下文/Hint 回调）在锁内同步安全放行。
+            resultCommitted = true
+            let fn = callbacksStorage.pointee.SetResult
+            _ = fn(engine, .allow)
+            engineLock.unlock()
             return
         }
         let controller = LoginStageController()
@@ -61,49 +64,58 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
             guard let self else { return }
             switch self.mechanism {
             case .login:
-                let prompter = SecurityAgentOldPasswordPrompter(callbacks: self.callbacksStorage, engine: self.engine)
+                let prompter = SecurityAgentOldPasswordPrompter(callbacks: self.callbacksStorage, engine: self.engine) { [weak self] in
+                    self?.canDisplayUI() == true
+                }
                 await controller.runLogin(io: self, prompt: prompter)
             case .apply:
                 await controller.runApply(io: self)
             }
         }
-        let cancelImmediately = state.withLock { s -> Bool in
-            if s.finished || s.destroyed { return true }
-            s.task = work
-            return false
-        }
-        if cancelImmediately { work.cancel() }
+        task = work
+        engineLock.unlock()
     }
 
     func deactivate() {
-        let running = state.withLock { s -> Task<Void, Never>? in
-            s.finished = true
-            defer { s.task = nil }
-            return s.task
+        let running: Task<Void, Never>?
+        engineLock.lock()
+        if hasContextIO && (mechanism == .apply || !handoffWritten) {
+            clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.stageIntent)
         }
+        engineActive = false
+        resultCommitted = true
+        running = task
+        task = nil
+        engineLock.unlock()
         running?.cancel()
     }
 
     func destroy() {
-        if mechanism == .apply {
-            clearHint(key: LoginEngineHintKey.oldCredential)
-            clearHint(key: LoginEngineHintKey.stageIntent)
+        let running: Task<Void, Never>?
+        engineLock.lock()
+        if hasContextIO && engineActive && (mechanism == .apply || !handoffWritten) {
+            clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.stageIntent)
         }
-        let running = state.withLock { s -> Task<Void, Never>? in
-            s.finished = true
-            s.destroyed = true
-            defer { s.task = nil }
-            return s.task
-        }
+        engineActive = false
+        resultCommitted = true
+        running = task
+        task = nil
+        engineLock.unlock()
         running?.cancel()
     }
 
-    private func isAlive() -> Bool {
-        state.withLock { !$0.destroyed }
+    private func canDisplayUI() -> Bool {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        return engineActive && !resultCommitted
     }
 
     func readContextString(key: String) -> String? {
-        guard hasContextIO, isAlive() else { return nil }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive else { return nil }
         let getter = callbacksStorage.pointee.GetContextValue
         var flags = AuthorizationContextFlags(rawValue: 0)
         var rawValue: UnsafePointer<AuthorizationValue>?
@@ -116,7 +128,9 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
     }
 
     func readContextSecret(key: String) throws -> SecureBuffer? {
-        guard hasContextIO, isAlive() else { return nil }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive else { return nil }
         let getter = callbacksStorage.pointee.GetContextValue
         var flags = AuthorizationContextFlags(rawValue: 0)
         var rawValue: UnsafePointer<AuthorizationValue>?
@@ -124,15 +138,17 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         guard status == errSecSuccess, let value = rawValue?.pointee, let data = value.data, value.length > 0 else {
             return nil
         }
-        let bytes = UnsafeRawBufferPointer(start: data, count: value.length)
-        var mutable = Array(bytes.prefix(while: { $0 != 0 }))
-        defer { _ = mutable.withUnsafeMutableBytes { memset_s($0.baseAddress, $0.count, 0, $0.count) } }
-        guard !mutable.isEmpty else { return nil }
-        return try SecureBuffer(consuming: &mutable)
+        // 直接从 C 字节区切片复制到锁页 SecureBuffer，不创建多余 Swift 堆数组。
+        let raw = UnsafeRawBufferPointer(start: data, count: value.length)
+        let count = raw.firstIndex(of: 0) ?? raw.count
+        guard count > 0 else { return nil }
+        return try SecureBuffer(copying: UnsafeRawBufferPointer(start: data, count: count))
     }
 
     func readHintData(key: String) -> Data? {
-        guard hasContextIO, isAlive() else { return nil }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive else { return nil }
         let getter = callbacksStorage.pointee.GetHintValue
         var rawValue: UnsafePointer<AuthorizationValue>?
         let status = key.withCString { getter(engine, $0, &rawValue) }
@@ -143,30 +159,35 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
     }
 
     func writeHintData(key: String, data: Data) throws {
-        guard hasContextIO, isAlive() else { throw KeyBridgeXPCError.serviceUnavailable }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive, !resultCommitted else { throw KeyBridgeXPCError.serviceUnavailable }
         let setter = callbacksStorage.pointee.SetHintValue
         let status: OSStatus = data.withUnsafeBytes { raw in
             var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
             return key.withCString { setter(engine, $0, &value) }
         }
         guard status == errSecSuccess else { throw KeyBridgeXPCError.serviceUnavailable }
+        if key == LoginEngineHintKey.stageIntent { handoffWritten = true }
     }
 
     func readHintSecret(key: String) throws -> SecureBuffer? {
-        guard hasContextIO, isAlive() else { return nil }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive else { return nil }
         let getter = callbacksStorage.pointee.GetHintValue
         var rawValue: UnsafePointer<AuthorizationValue>?
         let status = key.withCString { getter(engine, $0, &rawValue) }
         guard status == errSecSuccess, let value = rawValue?.pointee, let data = value.data, value.length > 0 else {
             return nil
         }
-        var mutable = Array(UnsafeRawBufferPointer(start: data, count: value.length))
-        defer { _ = mutable.withUnsafeMutableBytes { memset_s($0.baseAddress, $0.count, 0, $0.count) } }
-        return try SecureBuffer(consuming: &mutable)
+        return try SecureBuffer(copying: UnsafeRawBufferPointer(start: data, count: value.length))
     }
 
     func writeHintSecret(key: String, secret: SecureBuffer) throws {
-        guard hasContextIO, isAlive() else { throw KeyBridgeXPCError.serviceUnavailable }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive, !resultCommitted else { throw KeyBridgeXPCError.serviceUnavailable }
         let setter = callbacksStorage.pointee.SetHintValue
         let status: OSStatus = secret.withUnsafeBytes { raw in
             var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
@@ -175,20 +196,28 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         guard status == errSecSuccess else { throw KeyBridgeXPCError.serviceUnavailable }
     }
 
-    func clearHint(key: String) {
-        guard hasContextIO, isAlive() else { return }
+    @discardableResult
+    func clearHint(key: String) -> Bool {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive else { return false }
+        if key == LoginEngineHintKey.stageIntent { handoffWritten = false }
+        return clearHintLocked(key: key)
+    }
+
+    @discardableResult
+    private func clearHintLocked(key: String) -> Bool {
         let setter = callbacksStorage.pointee.SetHintValue
         var zero = AuthorizationValue(length: 0, data: nil)
-        _ = key.withCString { setter(engine, $0, &zero) }
+        let status = key.withCString { setter(engine, $0, &zero) }
+        return status == errSecSuccess
     }
 
     func setResult(_ result: LoginResult) {
-        let shouldCommit = state.withLock { s -> Bool in
-            guard !s.finished, !s.destroyed else { return false }
-            s.finished = true
-            return true
-        }
-        guard shouldCommit else { return }
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard engineActive, !resultCommitted else { return }
+        resultCommitted = true
         let value: AuthorizationResult = switch result {
         case .allow: .allow
         case .deny: .deny

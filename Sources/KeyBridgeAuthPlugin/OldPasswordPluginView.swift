@@ -23,7 +23,7 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     }
 
     deinit {
-        finish(.cancelled)
+        finish(.failed)
     }
 
     override func view(for type: SFViewType) -> NSView {
@@ -76,11 +76,22 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
                 finish(.archiveAndRebuild)
                 return
             }
-            let raw = secretField?.stringValue ?? ""
-            clearField()
-            var bytes = Array(raw.utf8)
-            guard !bytes.isEmpty, let buffer = try? SecureBuffer(consuming: &bytes) else {
-                finish(.cancelled)
+            // 直接从 AppKit 文本字段 UTF-8 缓冲复制到锁页 SecureBuffer，立刻清空字段；
+            // 空输入或锁页分配异常均返回 .failed（fail-open 降级），不冒充用户取消。
+            guard let field = secretField else {
+                finish(.failed)
+                return
+            }
+            let extracted: SecureBuffer? = autoreleasepool {
+                let text = field.stringValue as NSString
+                defer { field.stringValue = "" }
+                guard let cstr = text.utf8String else { return nil }
+                let len = strlen(cstr)
+                guard len > 0 else { return nil }
+                return try? SecureBuffer(copying: UnsafeRawBufferPointer(start: cstr, count: len))
+            }
+            guard let buffer = extracted else {
+                finish(.failed)
                 return
             }
             finish(.confirmed(buffer))
@@ -89,13 +100,13 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
 
     override func didDeactivate() {
         MainActor.assumeIsolated { clearField() }
-        finish(.cancelled)
+        finish(.failed)
     }
 
     func cancelPrompt() {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.clearField() }
-            self?.finish(.cancelled)
+            self?.finish(.failed)
         }
     }
 
@@ -125,52 +136,77 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     }
 }
 
-/// 将 SFAuthorizationPluginView 适配为 async/await 并绑定截止时间与任务取消。
+/// 将 SFAuthorizationPluginView 适配为 async/await，统一仲裁取消、超时与引擎失效状态（杜绝创建前取消竞态）。
 final class SecurityAgentOldPasswordPrompter: LoginOldPasswordPrompting, @unchecked Sendable {
     private let callbacks: UnsafePointer<AuthorizationCallbacks>
     private let engine: AuthorizationEngineRef
+    private let isEngineLive: @Sendable () -> Bool
 
-    init(callbacks: UnsafePointer<AuthorizationCallbacks>, engine: AuthorizationEngineRef) {
+    init(callbacks: UnsafePointer<AuthorizationCallbacks>, engine: AuthorizationEngineRef,
+         isEngineLive: @escaping @Sendable () -> Bool) {
         self.callbacks = callbacks
         self.engine = engine
+        self.isEngineLive = isEngineLive
     }
 
     func prompt(username: String, allowArchive: Bool, deadline: DispatchTime) async -> LoginOldPasswordChoice {
-        guard DispatchTime.now() < deadline, !Task.isCancelled else { return .cancelled }
-        let holder = OSAllocatedUnfairLock<OldPasswordPluginView?>(initialState: nil)
+        guard DispatchTime.now() < deadline, !Task.isCancelled, isEngineLive() else { return .failed }
+        struct PromptState {
+            var finished = false
+            var cancelled = false
+            var view: OldPasswordPluginView?
+        }
+        let state = OSAllocatedUnfairLock(initialState: PromptState())
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let finished = OSAllocatedUnfairLock(initialState: false)
                 @Sendable func resolve(_ choice: LoginOldPasswordChoice) {
-                    let first = finished.withLock { done in
-                        guard !done else { return false }
-                        done = true
+                    let first = state.withLock { s -> Bool in
+                        guard !s.finished else { return false }
+                        s.finished = true
+                        s.view = nil
                         return true
                     }
                     if first {
-                        holder.withLock { $0 = nil }
                         continuation.resume(returning: choice)
                     } else if case let .confirmed(buffer) = choice {
                         buffer.wipe()
                     }
                 }
                 DispatchQueue.global().asyncAfter(deadline: deadline) {
-                    holder.withLock { $0 }?.cancelPrompt()
-                    resolve(.cancelled)
+                    let view = state.withLock { s -> OldPasswordPluginView? in
+                        s.cancelled = true
+                        return s.view
+                    }
+                    view?.cancelPrompt()
+                    resolve(.failed)
                 }
                 DispatchQueue.main.async {
-                    guard DispatchTime.now() < deadline, !Task.isCancelled else {
-                        resolve(.cancelled)
+                    let shouldShow = state.withLock { !$0.finished && !$0.cancelled }
+                    guard shouldShow, DispatchTime.now() < deadline, !Task.isCancelled, self.isEngineLive() else {
+                        resolve(.failed)
                         return
                     }
                     let view = OldPasswordPluginView(callbacks: self.callbacks, engineRef: self.engine,
                                                      allowArchive: allowArchive, completion: resolve)
-                    holder.withLock { $0 = view }
+                    let attached = state.withLock { s -> Bool in
+                        guard !s.finished && !s.cancelled else { return false }
+                        s.view = view
+                        return true
+                    }
+                    guard attached, self.isEngineLive() else {
+                        view.cancelPrompt()
+                        resolve(.failed)
+                        return
+                    }
                     view.display()
                 }
             }
         } onCancel: {
-            holder.withLock { $0 }?.cancelPrompt()
+            let view = state.withLock { s -> OldPasswordPluginView? in
+                s.cancelled = true
+                return s.view
+            }
+            view?.cancelPrompt()
         }
     }
 }
