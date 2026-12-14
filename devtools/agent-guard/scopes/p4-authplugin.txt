@@ -7,6 +7,7 @@
 ^Tests/KeyBridgeSharedTests/AuthPlugin/
 ^Tests/KeyBridgeSharedTests/AuthDB/
 ^Tests/KeyBridgeSharedTests/Sync/
+^Tests/KeyBridgeSharedTests/XPC/PasswordStageOrderTests\.swift$
 ^Packaging/authdb-recovery\.js$
 ^Packaging/emergency-recovery\.sh$
 ^Packaging/check\.py$
