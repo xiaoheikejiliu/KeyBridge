@@ -4,6 +4,12 @@ import Foundation
 struct AuthDBSnapshotStore: Sendable {
     enum Failure: Error { case unsafeDirectory, cannotSave }
     let directory: URL
+    private let syncDirectory: @Sendable (Int32) -> Int32
+
+    init(directory: URL, syncDirectory: @escaping @Sendable (Int32) -> Int32 = { fsync($0) }) {
+        self.directory = directory
+        self.syncDirectory = syncDirectory
+    }
 
     /// 父目录须已存在。所有新建、清理、发布操作均相对已校验的目录描述符执行。
     func save(_ xml: Data) throws -> URL {
@@ -37,6 +43,8 @@ struct AuthDBSnapshotStore: Sendable {
         try file.synchronize()
         try file.close()
         guard renameatx_np(dir, temporary, dir, final, UInt32(RENAME_EXCL)) == 0 else { throw Failure.cannotSave }
+        // 文件数据已同步；rename 产生的目录项也必须落盘才能继续修复。
+        guard syncDirectory(dir) == 0 else { throw Failure.cannotSave }
         return directory.appendingPathComponent(final)
     }
 }

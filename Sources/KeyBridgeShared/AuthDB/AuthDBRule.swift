@@ -21,7 +21,8 @@ public struct AuthDBRule: Sendable, Equatable {
     }
 
     fileprivate init(fields: [String: Any]) throws {
-        guard let chain = fields["mechanisms"] as? [String], !chain.isEmpty,
+        guard fields["class"] as? String == "evaluate-mechanisms",
+              let chain = fields["mechanisms"] as? [String], !chain.isEmpty,
               chain.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                   $0.rangeOfCharacter(from: .controlCharacters) == nil }) else {
             throw AuthDBRuleError.invalidRule

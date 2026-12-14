@@ -8,12 +8,15 @@ enum ConsoleFixture {
                          "KeyBridgeAuthOther:login", "loginwindow:done"]
     static let healthy = [native[0], plugin] + native.dropFirst()
 
-    static func xml(_ mechanisms: [String] = native) -> Data {
+    static let ruleClass = "<key>class</key><string>evaluate-mechanisms</string>"
+    static let invalidClasses = ["", "<key>class</key><string>allow</string>", "<key>class</key><true/>"]
+
+    static func xml(_ mechanisms: [String] = native, classField: String = ruleClass) -> Data {
         Data("""
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0"><dict>
-          <key>class</key><string>evaluate-mechanisms</string>
+          \(classField)
           <key>mechanisms</key><array>\(mechanisms.map { "<string>\($0)</string>" }.joined())</array>
           <key>shared</key><true/><key>version</key><integer>5</integer>
           <key>future</key><dict><key>version</key><data>QUJD</data>
@@ -75,10 +78,18 @@ final class AuthDBRuleTests: XCTestCase {
         }
     }
 
+    func testRejectsMissingWrongAndNonStringClass() {
+        for field in F.invalidClasses {
+            XCTAssertThrowsError(try AuthDBRuleParser.parse(F.xml(classField: field))) {
+                XCTAssertEqual($0 as? AuthDBRuleError, .invalidRule)
+            }
+        }
+    }
+
     func testCorruptRuleIsNotRebuiltFromDefaults() throws {
         let duplicate = "<key>mechanisms</key><array><string>x</string></array>"
-        let invalid = ["", "<array/>", "<dict/>", "<dict><key>mechanisms</key><array><integer>1</integer></array></dict>",
-                       "<dict>\(duplicate)\(duplicate)</dict>"]
+        let invalid = ["", "<array/>", "<dict/>", "<dict>\(F.ruleClass)<key>mechanisms</key><array><integer>1</integer></array></dict>",
+                       "<dict>\(F.ruleClass)\(duplicate)\(duplicate)</dict>"]
         for body in invalid {
             XCTAssertThrowsError(try AuthDBRuleParser.parse(Data("<plist>\(body)</plist>".utf8)))
         }

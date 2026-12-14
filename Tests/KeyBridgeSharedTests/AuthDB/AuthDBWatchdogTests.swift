@@ -88,6 +88,19 @@ final class AuthDBWatchdogTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
     }
 
+    func testInvalidClassBlocksBeforeBackupOrWrite() async throws {
+        let root = try temporaryRoot(self)
+        for field in F.invalidClasses {
+            let runner = FakeConsole(F.xml(classField: field))
+            let watchdog = AuthDBWatchdog(runner: runner, verifier: FakeVerifier(),
+                                          directory: root.appendingPathComponent("never"))
+            let event = await watchdog.checkNow()
+            XCTAssertEqual(event.status, .invalidRule)
+            XCTAssertEqual(runner.writes.withLock { $0 }, 0)
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
     func testInvalidInputAccessOrBackupPreventsWrite() async throws {
         let root = try temporaryRoot(self)
         let directory = root.appendingPathComponent("link")

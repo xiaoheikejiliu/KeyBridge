@@ -66,6 +66,23 @@ final class AuthDBSafetyTests: XCTestCase {
         XCTAssertEqual(try mode(first), 0o600)
     }
 
+    func testDirectorySyncFailureAfterRenameBlocksSnapshotSuccess() throws {
+        let directory = try temporaryRoot(self).appendingPathComponent("snapshots")
+        let store = AuthDBSnapshotStore(directory: directory) { fd in
+            var actual = stat(), expected = stat()
+            XCTAssertEqual(fstat(fd, &actual), 0)
+            XCTAssertEqual(lstat(directory.path, &expected), 0)
+            XCTAssertEqual(actual.st_ino, expected.st_ino)
+            let files = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+            XCTAssertEqual(files?.count, 1)
+            XCTAssertEqual(files?.first?.hasSuffix(".plist"), true)
+            return -1
+        }
+        XCTAssertThrowsError(try store.save(ConsoleFixture.xml())) {
+            XCTAssertEqual($0 as? AuthDBSnapshotStore.Failure, .cannotSave)
+        }
+    }
+
     func testSnapshotRejectsSymlinksInAnyComponentAndLooseMode() throws {
         let root = try temporaryRoot(self)
         let target = root.appendingPathComponent("target", isDirectory: true)
