@@ -1,0 +1,143 @@
+#!/bin/bash
+# 构建部署包，不执行安装或任何安装钩子。
+set -euo pipefail
+
+fail() { printf 'build: %s\n' "$*" >&2; exit 1; }
+usage() {
+    printf '%s\n' '用法：Packaging/build.sh [--dry-run] [--output <dir>]' \
+        '       [--unsigned | --sign-app "Developer ID Application: … (HX9QCZ9RCK)"' \
+        '                     --sign-pkg "Developer ID Installer: … (HX9QCZ9RCK)"]'
+}
+
+root=$(cd -- "$(/usr/bin/dirname -- "$0")/.." && pwd -P)
+output="$root/.build/packaging"
+dry_run=0 unsigned=0 sign_app='' sign_pkg=''
+while (($#)); do
+    case "$1" in
+        --dry-run) dry_run=1; shift ;;
+        --unsigned) unsigned=1; shift ;;
+        --sign-app|--sign-pkg|--output)
+            (($# >= 2)) && [[ -n $2 && $2 != --* ]] || fail "$1 需要参数"
+            case "$1" in
+                --sign-app) sign_app=$2 ;;
+                --sign-pkg) sign_pkg=$2 ;;
+                --output) output=$2 ;;
+            esac
+            shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) fail "未知参数：$1" ;;
+    esac
+done
+team=HX9QCZ9RCK
+if ((unsigned)); then
+    [[ -z $sign_app && -z $sign_pkg ]] || fail '--unsigned 不可与签名选项并用'
+elif [[ -n $sign_app || -n $sign_pkg ]] || ((!dry_run)); then
+    [[ $sign_app == 'Developer ID Application: '*" ($team)" &&
+       $sign_pkg == 'Developer ID Installer: '*" ($team)" ]] || fail "须同时指定 Team $team 的完整 Application 和 Installer 身份"
+else
+    # 无需证书即可预览整个流程；实际构建不允许隐式 unsigned。
+    printf '%s\n' 'dry-run：预览未签名流程；实际构建须选 --unsigned 或同时指定两个签名身份。'
+fi
+
+# 在创建目录前验证物理路径，包括已经存在的祖先；不允许经路径穿越写到系统位置。
+[[ $output == /* ]] || output="$PWD/$output"
+if ((!dry_run)); then
+    ((EUID != 0)) || fail '请勿以 root 构建'
+    command -v xcodegen >/dev/null || fail '未找到 xcodegen'
+    base=$output
+    suffix=''
+    while [[ ! -d $base ]]; do
+        [[ ! -e $base && ! -L $base ]] || fail '输出目录不可用'
+        base=${base%/}
+        part=${base##*/}
+        [[ -n $part && $part != . && $part != .. ]] || fail '输出目录路径不明确'
+        suffix="/$part$suffix"
+        base=$(/usr/bin/dirname -- "$base")
+    done
+    base=$(cd -- "$base" && pwd -P)
+    output="${base%/}$suffix"
+    home=$(cd -- "$HOME" && pwd -P)
+    temp=$(cd -- "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)" && pwd -P)
+    [[ $output == "$root/"* || $output == "$home/"* || $output == "$temp/"* ]] ||
+        fail '输出目录必须位于工作区、用户主目录或 macOS 用户临时目录下'
+    /bin/mkdir -p -- "$output"
+    umask 077
+    work=$(/usr/bin/mktemp -d "$output/.keybridge-build.XXXXXXXX")
+    trap '/bin/rm -rf -- "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    umask 022
+else
+    work="$output/.keybridge-build.<temp>"
+fi
+
+run() {
+    if ((dry_run)); then
+        printf '  %q' "$1"; shift
+        printf ' %q' "$@"; printf '\n'
+    else
+        "$@"
+    fi
+}
+
+run xcodegen generate --no-env --spec "$root/project.yml"
+for target in KeyBridgeAgent KeyBridgeDaemon KeyBridgeMigrator KeyBridgeAuthPlugin; do
+    run /usr/bin/xcodebuild -project "$root/KeyBridge.xcodeproj" -scheme "$target" \
+        -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$work/DerivedData" \
+        'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
+done
+
+products="$work/DerivedData/Build/Products/Release"
+stage="$work/root"
+agent="$stage/Applications/KeyBridgeAgent.app"
+daemon="$stage/Library/PrivilegedHelperTools/com.keybridge.daemon"
+migrator="$stage/usr/local/bin/keybridge-migrate"
+plugin="$stage/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle"
+agent_plist="$stage/Library/LaunchAgents/com.keybridge.agent.plist"
+daemon_plist="$stage/Library/LaunchDaemons/com.keybridge.daemon.plist"
+run /bin/mkdir -p "${agent%/*}" "${daemon%/*}" "${migrator%/*}" "${plugin%/*}" "${agent_plist%/*}" "${daemon_plist%/*}"
+run /usr/bin/ditto --noqtn --noacl --norsrc "$products/KeyBridgeAgent.app" "$agent"
+run /usr/bin/ditto --noqtn --noacl --norsrc "$products/KeyBridgeAuth.bundle" "$plugin"
+run /bin/chmod -R go-w "$agent" "$plugin"
+run /usr/bin/install -m 0755 "$products/KeyBridgeDaemon" "$daemon"
+run /usr/bin/install -m 0755 "$products/KeyBridgeMigrator" "$migrator"
+run /usr/bin/install -m 0644 "$root/Packaging/com.keybridge.agent.plist" "$agent_plist"
+run /usr/bin/install -m 0644 "$root/Packaging/com.keybridge.daemon.plist" "$daemon_plist"
+run /usr/bin/plutil -lint -- "$agent_plist" "$daemon_plist" "$root/Packaging/components.plist" "$root/Packaging/requirements.plist"
+
+sign_code() {
+    local path=$1 id=$2 requirement
+    requirement="identifier \"$id\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\""
+    run /usr/bin/codesign --force --options runtime --timestamp --identifier "$id" --sign "$sign_app" "$path"
+    run /usr/bin/codesign --verify --strict --deep -R "$requirement" "$path"
+}
+if [[ -n $sign_app ]]; then
+    sign_code "$agent" com.keybridge.agent
+    sign_code "$daemon" com.keybridge.daemon
+    sign_code "$migrator" com.keybridge.migrator
+    sign_code "$plugin" com.keybridge.authplugin
+fi
+
+version='<CFBundleShortVersionString>'
+if ((!dry_run)); then
+    version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -n -- "$agent/Contents/Info.plist")
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '无效的包版本'
+fi
+for script in preinstall postinstall; do
+    [[ -x "$root/Packaging/scripts/$script" ]] || fail "安装钩子不可执行：$script"
+done
+component="$work/KeyBridge-component.pkg"
+distribution="$work/Distribution.xml"
+archive="$work/KeyBridge-$version.pkg"
+run /usr/bin/pkgbuild --root "$stage" --install-location / --ownership recommended \
+    --identifier com.keybridge.pkg --version "$version" --component-plist "$root/Packaging/components.plist" \
+    --scripts "$root/Packaging/scripts" "$component"
+run /usr/bin/productbuild --synthesize --product "$root/Packaging/requirements.plist" --package "$component" "$distribution"
+product_args=(--distribution "$distribution" --package-path "$work")
+if [[ -n $sign_pkg ]]; then product_args+=(--sign "$sign_pkg" --timestamp); fi
+run /usr/bin/productbuild "${product_args[@]}" "$archive"
+if [[ -n $sign_pkg ]]; then run /usr/sbin/pkgutil --check-signature "$archive"; fi
+final="$output/${archive##*/}"
+[[ ! -e $final && ! -L $final ]] || fail "输出已存在：$final"
+# 同一文件系统内以硬链接独占发布，防止并发构建覆盖已有产物。
+run /usr/bin/perl -e 'link($ARGV[0], $ARGV[1]) or die "cannot publish package: $!\n"' "$archive" "$final"
+printf '%s\n' "输出：$final"
