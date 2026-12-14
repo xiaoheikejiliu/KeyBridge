@@ -1,2 +1,6 @@
 ^Sources/KeyBridgeShared/Config/
 ^Tests/KeyBridgeSharedTests/Config/
+^Sources/KeyBridgeShared/JIT/ADGroupPrivilegeMapper\.swift$
+^Sources/KeyBridgeShared/Network/EmergencyEscapePolicy\.swift$
+^Tests/KeyBridgeSharedTests/JIT/
+^Tests/KeyBridgeSharedTests/Network/
