@@ -1,0 +1,83 @@
+import Darwin
+import Foundation
+import Security
+import XCTest
+@testable import KeyBridgeShared
+
+func temporaryRoot(_ test: XCTestCase) throws -> URL {
+    // Foundation 会把 /private/var 显示成 /var；测试也要给 O_NOFOLLOW_ANY 真实物理路径。
+    let path = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+    defer { free(path) }
+    let root = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    test.addTeardownBlock { try FileManager.default.removeItem(at: root) }
+    return root
+}
+
+final class AuthDBSafetyTests: XCTestCase {
+    func testRunnerRejectsMissingTokenAndNonRootBeforeLaunchingProcess() throws {
+        let rule = try AuthDBRuleParser.parse(ConsoleFixture.xml())
+        let runner = AuthDBCommandRunner(authorization: nil)
+        XCTAssertThrowsError(try runner.write(rule)) {
+            XCTAssertEqual($0 as? AuthDBCommandRunner.Failure, .unauthorized)
+        }
+        // 有令牌的路径只测纯门禁，绝不交给真实 runner。
+        XCTAssertThrowsError(try AuthDBCommandRunner.requireWriteAccess(euid: 0, authorization: nil))
+        XCTAssertThrowsError(try AuthDBCommandRunner.requireWriteAccess(euid: 501, authorization: .repairConsoleRule))
+        XCTAssertNoThrow(try AuthDBCommandRunner.requireWriteAccess(euid: 0, authorization: .repairConsoleRule))
+    }
+
+    func testSystemRequirementAndUnsafeBundlePaths() throws {
+        typealias Verifier = SystemPluginSignatureVerifier
+        let requirement = try Verifier.requirement()
+        var text: CFString?
+        XCTAssertEqual(SecRequirementCopyString(requirement, [], &text), errSecSuccess)
+        let string = try XCTUnwrap(text) as String
+        for fragment in ["anchor apple generic", "HX9QCZ9RCK", "com.keybridge.authplugin"] {
+            XCTAssertTrue(string.contains(fragment))
+        }
+        let root = try temporaryRoot(self)
+        let bundle = root.appendingPathComponent("Unsigned.bundle", isDirectory: true)
+        XCTAssertThrowsError(try Verifier.bundleIdentity(at: bundle))
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: false)
+        if geteuid() != 0 { XCTAssertThrowsError(try Verifier.bundleIdentity(at: bundle)) }
+        XCTAssertThrowsError(try Verifier.checkSignature(at: bundle))
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: bundle)
+        XCTAssertThrowsError(try Verifier.bundleIdentity(at: link))
+    }
+
+    func testPrivateAtomicSnapshotsNeverOverwrite() throws {
+        let root = try temporaryRoot(self)
+        let store = AuthDBSnapshotStore(directory: root.appendingPathComponent("snapshots", isDirectory: true))
+        let first = try store.save(ConsoleFixture.xml())
+        let second = try store.save(ConsoleFixture.xml(ConsoleFixture.healthy))
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try Data(contentsOf: first), ConsoleFixture.xml())
+        XCTAssertEqual(try Data(contentsOf: second), ConsoleFixture.xml(ConsoleFixture.healthy))
+        let files = try FileManager.default.contentsOfDirectory(atPath: store.directory.path)
+        XCTAssertEqual(Set(files), [first.lastPathComponent, second.lastPathComponent])
+        func mode(_ url: URL) throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        }
+        XCTAssertEqual(try mode(store.directory), 0o700)
+        XCTAssertEqual(try mode(first), 0o600)
+    }
+
+    func testSnapshotRejectsSymlinksInAnyComponentAndLooseMode() throws {
+        let root = try temporaryRoot(self)
+        let target = root.appendingPathComponent("target", isDirectory: true)
+        let link = root.appendingPathComponent("link", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: target, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try fm.createSymbolicLink(at: link, withDestinationURL: target)
+        for url in [link, link.appendingPathComponent("child")] {
+            XCTAssertThrowsError(try AuthDBSnapshotStore(directory: url).save(ConsoleFixture.xml()))
+        }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: target.path)
+        XCTAssertThrowsError(try AuthDBSnapshotStore(directory: target).save(ConsoleFixture.xml()))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: target.path), [])
+    }
+}
