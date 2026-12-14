@@ -1,38 +1,47 @@
 import Foundation
 import os
 
-/// 全部连接共用。按本地 UID 的滑动窗口计数；同一账号最多一个在途操作，
-/// 慢速目录调用不持有锁，不阻塞其他账号。仅在授权后创建条目。
+/// 全部连接共用。每个 UID 最多一个在途操作，慢速目录调用不持有锁。
 final class FailureLimiter: Sendable {
-    private struct State {
-        var failures: [uid_t: [ContinuousClock.Instant]] = [:]
-        var active: Set<uid_t> = []
+    private struct Entry {
+        var failures: [ContinuousClock.Instant] = []
+        var active = false
     }
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let entries = OSAllocatedUnfairLock(initialState: [uid_t: Entry]())
     private let now: @Sendable () -> ContinuousClock.Instant
     private let limit: Int
     private let window: Duration
+    private let capacity: Int
 
-    init(limit: Int = 5, window: Duration = .seconds(60), now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
+    init(limit: Int = 5, window: Duration = .seconds(60), capacity: Int = 1024,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.limit = limit
         self.window = window
+        self.capacity = capacity
         self.now = now
     }
 
     func attempt(uid: uid_t, _ operation: () throws -> Void) throws {
-        try state.withLock { state in
+        try entries.withLock { table in
             let cutoff = now() - window
-            state.failures[uid]?.removeAll { $0 <= cutoff }
-            guard (state.failures[uid]?.count ?? 0) < limit, state.active.insert(uid).inserted else {
+            // 同时回收其他 UID 的过期条目，保留在途请求。满表拒绝新 UID，不驱逐有效限流记录。
+            for (key, entry) in table where !entry.active && (entry.failures.last ?? cutoff) <= cutoff {
+                table.removeValue(forKey: key)
+            }
+            var entry = table[uid] ?? Entry()
+            entry.failures.removeAll { $0 <= cutoff }
+            guard !entry.active, entry.failures.count < limit, table[uid] != nil || table.count < capacity else {
                 throw KeyBridgeXPCError.rateLimited
             }
+            entry.active = true
+            table[uid] = entry
         }
         var succeeded = false
         defer {
-            state.withLock { [succeeded] state in
-                state.active.remove(uid)
-                if !succeeded { state.failures[uid, default: []].append(now()) }
-                if state.failures[uid]?.isEmpty == true { state.failures[uid] = nil }
+            entries.withLock { [succeeded] table in
+                table[uid]?.active = false
+                if !succeeded { table[uid]?.failures.append(now()) }
+                if table[uid]?.failures.isEmpty == true { table[uid] = nil }
             }
         }
         try operation()

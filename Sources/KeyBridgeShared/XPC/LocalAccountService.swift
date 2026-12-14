@@ -50,10 +50,33 @@ enum LocalAccountPolicy {
 }
 
 struct OpenDirectoryLocalAccountService: LocalAccountService {
-    private let limiter = FailureLimiter()
+    typealias Lookup = @Sendable (String, uid_t) throws -> (record: ODRecordRef, uid: uid_t)
+    private let limiter: FailureLimiter
+    private let lookup: Lookup
+
+    init(limiter: FailureLimiter = FailureLimiter(), lookup: @escaping Lookup = authorizedRecord) {
+        self.limiter = limiter
+        self.lookup = lookup
+    }
 
     func changePassword(username: String, callerUID: uid_t, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws {
         try LocalAccountPolicy.validate(username: username)
+        if callerUID == 0 {
+            // root 可以代表不同用户；只有查询并授权后才知道应计入哪个 UID。
+            let target = try lookup(username, callerUID)
+            try limiter.attempt(uid: target.uid) {
+                try change(target.record, oldPassword, newPassword)
+            }
+        } else {
+            // 非 root 只允许操作本人，目录查询之前就能按内核提供的 UID 占位并限流。
+            try limiter.attempt(uid: callerUID) {
+                let target = try lookup(username, callerUID)
+                try change(target.record, oldPassword, newPassword)
+            }
+        }
+    }
+
+    private static func authorizedRecord(_ username: String, _ callerUID: uid_t) throws -> (ODRecordRef, uid_t) {
         let path = LocalAccountPolicy.localNode
         let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
                     kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
@@ -71,13 +94,16 @@ struct OpenDirectoryLocalAccountService: LocalAccountService {
         }
         let uid = try LocalAccountPolicy.authorize(username: username, recordName: name as String,
                                                    attributes: details as NSDictionary, callerUID: callerUID)
-        try limiter.attempt(uid: uid) {
-            try oldPassword.withConsumedPassword { old in
-                try newPassword.withConsumedPassword { new in
-                    // CFOpenDirectory 等价于 ODRecord.changePassword；不传 nil 旧口令，不走管理员重置路径。
-                    guard ODRecordChangePassword(record, old, new, nil) else {
-                        throw KeyBridgeXPCError.passwordChangeFailed
-                    }
+        return (record, uid)
+    }
+
+    private func change(_ record: ODRecordRef, _ oldPassword: SecureBuffer, _ newPassword: SecureBuffer) throws {
+        try oldPassword.withConsumedPassword { old in
+            try newPassword.withConsumedPassword { new in
+                // 不传 nil 旧口令，不走管理员重置路径。同步 OD 调用无法强行取消；
+                // 即使客户端超时，也保留该 UID 的占位和借用缓冲区直到原生调用返回。
+                guard ODRecordChangePassword(record, old, new, nil) else {
+                    throw KeyBridgeXPCError.passwordChangeFailed
                 }
             }
         }

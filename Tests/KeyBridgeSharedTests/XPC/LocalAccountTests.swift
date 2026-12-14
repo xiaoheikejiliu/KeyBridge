@@ -68,6 +68,40 @@ final class LocalAccountTests: XCTestCase {
         XCTAssertThrowsError(try authorize(0))
     }
 
+    func testRateLimitedCallerNeverReachesDirectory() throws {
+        let lookups = OSAllocatedUnfairLock(initialState: 0)
+        let service = OpenDirectoryLocalAccountService(limiter: FailureLimiter(limit: 1)) { _, _ in
+            lookups.withLock { $0 += 1 }
+            throw KeyBridgeXPCError.accountNotAllowed
+        }
+        var a: [UInt8] = [1], b: [UInt8] = [2]
+        let old = try SecureBuffer(consuming: &a), new = try SecureBuffer(consuming: &b)
+        defer { old.wipe(); new.wipe() }
+        for (uid, expected) in [(501, KeyBridgeXPCError.accountNotAllowed), (501, .rateLimited), (502, .accountNotAllowed)] {
+            XCTAssertThrowsError(try service.changePassword(username: "amy", callerUID: uid_t(uid),
+                                                             oldPassword: old, newPassword: new)) {
+                XCTAssertEqual($0 as? KeyBridgeXPCError, expected)
+            }
+        }
+        XCTAssertEqual(lookups.withLock { $0 }, 2)
+    }
+
+    func testBoundedTableRetainsActiveAndReclaimsExpiredUsers() throws {
+        let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
+        let limiter = FailureLimiter(limit: 1, window: .seconds(10), capacity: 2, now: { clock.withLock { $0 } })
+        XCTAssertThrowsError(try limiter.attempt(uid: 501) { throw KeyBridgeXPCError.passwordChangeFailed })
+        try limiter.attempt(uid: 502) {
+            XCTAssertThrowsError(try limiter.attempt(uid: 503) { XCTFail() }) {
+                XCTAssertEqual($0 as? KeyBridgeXPCError, .rateLimited)
+            }
+            XCTAssertThrowsError(try limiter.attempt(uid: 501) { XCTFail() })
+            clock.withLock { $0 += .seconds(10) }
+            try limiter.attempt(uid: 503) {} // 回收过期的 501，不能驱逐在途的 502
+            XCTAssertThrowsError(try limiter.attempt(uid: 502) { XCTFail() })
+        }
+        try limiter.attempt(uid: 504) { try limiter.attempt(uid: 505) {} }
+    }
+
     func testSlidingFailureWindowAndConcurrentAdmission() throws {
         let clock = OSAllocatedUnfairLock(initialState: ContinuousClock.now)
         let limiter = FailureLimiter(limit: 2, window: .seconds(10), now: { clock.withLock { $0 } })
