@@ -8,9 +8,19 @@ final class LoginFixture: Sendable {
     enum Scenario {
         case drift, inSync, missing, offline, safeMode, escape, unconfigured, probeTimeout
         case wrongPassword, kdcTimeout, lateSuccess, cancelled, archive, syncFailure, forwardFailure
-        case promptTimeout, deactivated
+        case promptTimeout, deactivated, stalledUpdate, cancelledUpdate, stalledJIT
     }
     let scenario: Scenario
+    let releaseJIT = DispatchSemaphore(value: 0)
+    private let gate = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+    var updateSuspended: Bool { gate.withLock { $0 != nil } }
+    func resumeUpdate() {
+        let continuation = gate.withLock { value in
+            defer { value = nil }
+            return value
+        }
+        continuation?.resume()
+    }
     let username = "sampleuser"
     let audit = AuditCollector(sink: SilentSink())
     private struct SilentSink: AuditSink { func record(_ event: AuditEvent) {} }
@@ -49,7 +59,8 @@ final class LoginFixture: Sendable {
         let network = IntranetReachabilityProbe(observer: self, dns: self, tcp: self)
         let coordinator = LoginMechanismCoordinator(routing: .init(network: network, boot: self),
             directory: self, groups: groups, resetPolicy: resetPolicy, audit: audit)
-        let timeout = [.probeTimeout, .lateSuccess, .promptTimeout].contains(scenario) ? 0.18 : 1.0
+        let short: [Scenario] = [.probeTimeout, .lateSuccess, .promptTimeout, .stalledUpdate, .stalledJIT]
+        let timeout = short.contains(scenario) ? 0.18 : 1.0
         var values: [String: Any] = ["networkTimeout": timeout, "kdcOverrides": ["dc.example.test"]]
         if scenario != .unconfigured { values["kerberosRealm"] = "example.test" }
         let config = KeyBridgeConfig.parse(values)
@@ -57,16 +68,17 @@ final class LoginFixture: Sendable {
         let policy = try EmergencyEscapePolicy(enabled: true, adminAccounts: [username])
         let context = TestContext(fixture: self)
         let detector = PasswordDriftDetector(verifier: self)
-        let sync = CredentialSyncCoordinator(detector: detector, updater: self, keychain: self,
-                                             fileVault: self, resetPolicy: resetPolicy)
+        let sync = LoginSyncBackend(verifier: self, updater: self, keychain: self,
+                                    fileVault: self, resetPolicy: resetPolicy)
+        let previous: [Scenario] = [.drift, .syncFailure, .promptTimeout, .deactivated, .stalledUpdate, .cancelledUpdate]
         let session = try ProvidedAccountSession(username: username, input: testBytes(),
-            previous: [.drift, .syncFailure, .promptTimeout, .deactivated].contains(scenario) ? testBytes(previous: true) : nil,
+            previous: previous.contains(scenario) ? testBytes(previous: true) : nil,
             kerberos: { [self] remaining in
                 XCTAssertGreaterThan(remaining, 0)
                 if scenario == .lateSuccess { XCTAssertLessThan(remaining, 0.15) }
                 return self
             }, detector: detector, sync: sync,
-            jit: JITProvisioner(runner: self, directory: self, effectiveUID: { 0 }),
+            jit: LoginJITBackend(runner: self, directory: self, effectiveUID: { 0 }),
             snapshot: { .init(users: [:], usedUIDs: [501], homes: []) },
             authorize: { plan in
                 XCTAssertEqual(plan.role, .standard)
@@ -153,18 +165,27 @@ extension LoginFixture: KerberosClient, LDAPClient, LocalPasswordVerifier {
         mark("verify")
         track(password)
         switch scenario {
-        case .missing: return .localAccountMissing
+        case .missing, .stalledJIT: return .localAccountMissing
         case .inSync, .forwardFailure: return .inSync
         default: return .drifted
         }
     }
 }
 
-extension LoginFixture: LocalPasswordUpdater, KeychainSyncAdapter, FileVaultTokenVerifier {
-    func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer) async throws(LocalUpdateError) {
-        mark("od")
+extension LoginFixture: LoginLocalUpdater, KeychainSyncAdapter, FileVaultTokenVerifier {
+    func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer,
+                window: LoginWriteWindow) async throws(LocalUpdateError) {
+        XCTAssertEqual(window.deadline, probeDeadline)
         if let oldPassword { track(oldPassword) }
         track(newPassword)
+        if scenario == .stalledUpdate || scenario == .cancelledUpdate {
+            await withCheckedContinuation { continuation in
+                gate.withLock { $0 = continuation }
+            }
+            mark("resumed")
+        }
+        guard (try? window.check()) != nil else { mark("expired"); throw .timedOut }
+        mark("od")
         if scenario == .syncFailure { throw .disconnected }
     }
     func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
@@ -178,8 +199,17 @@ extension LoginFixture: LocalPasswordUpdater, KeychainSyncAdapter, FileVaultToke
 
 extension LoginFixture: JITCommandRunner, JITDirectory {
     func run(_ command: JITCommand, authorization: JITWriteAuthorization, until deadline: DispatchTime) { mark("home") }
-    func preflight(_ auth: JITWriteAuthorization) {}
-    func create(_ auth: JITWriteAuthorization, until deadline: DispatchTime) { mark("create") }
+    func preflight(_ auth: JITWriteAuthorization) {
+        if scenario == .stalledJIT {
+            mark("preflight")
+            _ = releaseJIT.wait(timeout: .now() + 2)
+            mark("resumed")
+        }
+    }
+    func create(_ auth: JITWriteAuthorization, until deadline: DispatchTime) throws {
+        XCTAssertLessThanOrEqual(deadline, try XCTUnwrap(probeDeadline))
+        mark("create")
+    }
     func prepareHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) {}
     func captureHome(_ auth: JITWriteAuthorization) {}
     func publishHome(_ auth: JITWriteAuthorization, until deadline: DispatchTime) { mark("publish") }

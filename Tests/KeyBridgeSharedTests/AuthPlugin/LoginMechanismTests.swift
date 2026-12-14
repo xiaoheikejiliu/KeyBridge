@@ -113,6 +113,59 @@ final class LoginMechanismTests: XCTestCase {
         }
     }
 
+    func testSuspendedODCopiesWipedBeforeResumeAndLateCommitRejected() async throws {
+        for scenario in [LoginFixture.Scenario.stalledUpdate, .cancelledUpdate] {
+            let f = LoginFixture(scenario)
+            defer { f.resumeUpdate() }
+            let task = Task { try await f.run() }
+            if scenario == .cancelledUpdate {
+                await waitUntil { f.updateSuspended }
+                task.cancel()
+            }
+            try await task.value
+            XCTAssertTrue(f.updateSuspended)
+            f.checkWiped()
+            XCTAssertEqual(f.delivered, [.allow])
+            XCTAssertEqual(f.audit.recentEvents().first?.errorCode, .timedOut)
+            f.resumeUpdate()
+            await waitUntil { f.steps.contains("expired") }
+            XCTAssertEqual(f.steps, ["probe", "tgt", "verify", "prompt", "verify", "resumed", "expired"])
+            XCTAssertEqual(f.delivered, [.allow])
+        }
+    }
+
+    func testJITCannotStartCreationAfterLatePreflight() async throws {
+        let f = LoginFixture(.stalledJIT)
+        defer { f.releaseJIT.signal() }
+        try await f.run()
+        XCTAssertEqual(f.delivered, [.allow])
+        XCTAssertEqual(f.steps.last, "preflight")
+        f.checkWiped()
+        f.releaseJIT.signal()
+        await waitUntil { f.steps.contains("resumed") }
+        XCTAssertEqual(f.steps, ["probe", "tgt", "verify", "ldap", "preflight", "resumed"])
+    }
+
+    func testSessionRevocationCoversAllCopiesAndRejectsNewOnes() throws {
+        var bytes: [UInt8] = [65, 66, 67]
+        let source = try SecureBuffer(consuming: &bytes)
+        defer { source.wipe() }
+        let registry = LoginSessionBuffers()
+        let copies = try (0..<4).map { _ in try registry.copy(source) }
+        registry.invalidate()
+        for copy in copies { XCTAssertTrue(copy.withUnsafeBytes { $0.allSatisfy { $0 == 0 } }) }
+        XCTAssertThrowsError(try registry.copy(source))
+        XCTAssertThrowsError(try registry.consume(copies) { XCTFail("不可借用已失效副本") })
+        XCTAssertThrowsError(try registry.register(source))
+        XCTAssertTrue(source.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        let end = ContinuousClock.now + .milliseconds(500)
+        while !condition(), ContinuousClock.now < end { await Task.yield() }
+        XCTAssertTrue(condition())
+    }
+
     func testArchiveRequiresExplicitPolicyAndChoice() async throws {
         let denied = LoginFixture(.archive)
         try await denied.run()
