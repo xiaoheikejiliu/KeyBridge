@@ -40,8 +40,9 @@ public enum PasswordPolicyEvaluator {
         if flags & lockout != 0 || (attributes.computedAccountControl == nil && (attributes.lockoutTime ?? 0) > 0) {
             return .locked
         }
-        // pwdLastSet=0 是下次登录必须改密，与 expiry 字段的哨兵含义不同。
+        // pwdLastSet=0 明确要求改密。仅有计算到期值为零时，不能推断为永不过期。
         if flags & passwordExpired != 0 || attributes.pwdLastSet == 0 { return .expired }
+        if attributes.passwordExpiryTime == 0 { return .unknown }
         if flags & dontExpirePassword != 0 { return .neverExpires }
         guard let raw = attributes.passwordExpiryTime else { return .unknown }
         if ADTime.isNeverExpires(raw) { return .neverExpires }

@@ -7,7 +7,7 @@ public enum ADTime {
     private static let ticksPerSecond = 10_000_000.0
 
     public static func isNeverExpires(_ value: Int64) -> Bool {
-        value == 0 || value == Int64.max
+        value == Int64.max
     }
 
     public static func date(from fileTime: Int64) -> Date? {

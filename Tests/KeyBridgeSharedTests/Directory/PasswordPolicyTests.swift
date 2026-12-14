@@ -11,11 +11,11 @@ final class PasswordPolicyTests: XCTestCase {
         let date = now.addingTimeInterval(0.125)
         XCTAssertEqual(ADTime.date(from: ticks), date)
         XCTAssertEqual(ADTime.fileTime(from: date), ticks)
-        for sentinel: Int64 in [0, 0x7FFF_FFFF_FFFF_FFFF] {
-            XCTAssertTrue(ADTime.isNeverExpires(sentinel))
-            XCTAssertNil(ADTime.date(from: sentinel))
-            XCTAssertEqual(evaluate(.init(userAccountControl: 0, passwordExpiryTime: sentinel)), .neverExpires)
-        }
+        XCTAssertFalse(ADTime.isNeverExpires(0))
+        XCTAssertNil(ADTime.date(from: 0))
+        XCTAssertTrue(ADTime.isNeverExpires(0x7FFF_FFFF_FFFF_FFFF))
+        XCTAssertNil(ADTime.date(from: .max))
+        XCTAssertEqual(evaluate(.init(userAccountControl: 0, passwordExpiryTime: .max)), .neverExpires)
         XCTAssertNil(ADTime.fileTime(from: Date(timeIntervalSince1970: .infinity)))
         XCTAssertNil(ADTime.date(from: -1))
     }
@@ -24,12 +24,21 @@ final class PasswordPolicyTests: XCTestCase {
         PasswordPolicyEvaluator.evaluate(attributes, now: now)
     }
 
+    func testZeroComputedExpiryRequiresChangeOrIsUnknown() {
+        let forced = evaluate(.init(userAccountControl: 0, pwdLastSet: 0, passwordExpiryTime: 0))
+        XCTAssertEqual(forced, .expired)
+        var planner = ExpiryNotificationPlanner(thresholds: [14, 7, 3])
+        XCTAssertEqual(planner.reminder(for: forced, now: now), .expired)
+        XCTAssertEqual(evaluate(.init(userAccountControl: 0, passwordExpiryTime: 0)), .unknown)
+        XCTAssertEqual(evaluate(.init(userAccountControl: 0, pwdLastSet: 123, passwordExpiryTime: 0)), .unknown)
+        XCTAssertEqual(evaluate(.init(userAccountControl: 0x10000, passwordExpiryTime: 0)), .unknown)
+    }
+
     func testUACAndComputedLockoutPrecedence() {
         XCTAssertEqual(evaluate(.init(userAccountControl: 0x10000)), .neverExpires)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0x10002, lockoutTime: 1)), .disabled)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0x800000)), .expired)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0, computedAccountControl: 0x800000)), .expired)
-        XCTAssertEqual(evaluate(.init(userAccountControl: 0, pwdLastSet: 0, passwordExpiryTime: 0)), .expired)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0x10)), .locked)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0, computedAccountControl: 0x10)), .locked)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0, lockoutTime: 1)), .locked)
@@ -47,6 +56,19 @@ final class PasswordPolicyTests: XCTestCase {
         let expiry = now.addingTimeInterval(1)
         XCTAssertEqual(evaluate(.init(userAccountControl: 0, passwordExpiryTime: ADTime.fileTime(from: expiry))),
                        .valid(expiresAt: expiry, daysRemaining: 1))
+    }
+
+    func testSameDayExpiryEscalatesOnceAfterThresholdOrDaily() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        for days in [7, 1] {
+            var planner = ExpiryNotificationPlanner(thresholds: [14, 7, 3], calendar: calendar)
+            let status = PasswordStatus.valid(expiresAt: now.addingTimeInterval(Double(days) * 86_400), daysRemaining: days)
+            XCTAssertEqual(planner.reminder(for: status, now: now), days == 7 ? .threshold(days: 7) : .daily(daysRemaining: 1))
+            XCTAssertEqual(planner.reminder(for: .expired, now: now.addingTimeInterval(60)), .expired)
+            XCTAssertNil(planner.reminder(for: .expired, now: now.addingTimeInterval(120)))
+            XCTAssertEqual(planner.reminder(for: .expired, now: now.addingTimeInterval(86_400)), .expired)
+        }
     }
 
     func testThresholdDeduplicationAndDailyEscalation() {

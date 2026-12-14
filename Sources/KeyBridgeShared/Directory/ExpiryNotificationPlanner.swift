@@ -13,7 +13,7 @@ public struct ExpiryNotificationPlanner: Sendable {
     private let calendar: Calendar
     private var expiry: Date?
     private var lastThreshold: Int?
-    private var lastDaily: Date?
+    private var lastDaily: (day: Date, expired: Bool)?
 
     public init(thresholds: [Int], calendar: Calendar = .autoupdatingCurrent) {
         self.thresholds = Set(thresholds.filter { $0 > 0 }).sorted()
@@ -46,8 +46,13 @@ public struct ExpiryNotificationPlanner: Sendable {
 
     private mutating func oncePerDay(_ reminder: ExpiryReminder, now: Date) -> ExpiryReminder? {
         let day = calendar.startOfDay(for: now)
-        if let lastDaily, day <= lastDaily { return nil }
-        lastDaily = day
+        let expired = reminder == .expired
+        if let lastDaily {
+            guard day >= lastDaily.day else { return nil }
+            // 同日仅允许从临期升级到已过期，不重复发送或降级。
+            if day == lastDaily.day && (!expired || lastDaily.expired) { return nil }
+        }
+        lastDaily = (day, expired)
         return reminder
     }
 }
