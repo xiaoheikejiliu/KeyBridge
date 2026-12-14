@@ -13,7 +13,9 @@ private final class Machine: MigrationTransaction, MigrationProbe {
     var unbindFails = false
     var loseToken = false
     var undoFails = false
+    var editAfterBackup = false
     var concurrentEdit = false
+    var intents = [Int]()
     var failedPhase: Phase?
 
     init(_ plan: Plan) {
@@ -35,10 +37,12 @@ private final class Machine: MigrationTransaction, MigrationProbe {
         if failBackup { throw MigrationFailure.storage }
         journal = Checkpoint()
         events.append("backup")
+        if editAfterBackup { current = plan.states[1] }
     }
     func save(_ point: Checkpoint) throws {
         journal = point
         events.append(point.phase.rawValue)
+        if let pending = point.pending { intents.append(pending) }
         if concurrentEdit && point.pending == 1 { current = plan.states[1] }
         if failedPhase == point.phase { throw MigrationFailure.storage }
     }
@@ -130,6 +134,37 @@ final class MigrationExecutionTests: XCTestCase {
         drift.current.evidence.gui = true
         XCTAssertThrowsError(try MigrationExecutor(transaction: drift).run(plan))
         XCTAssertTrue(drift.events.isEmpty)
+    }
+
+    func testDriftThenImmediateCLIResumeNeverRevertsExternalChange() throws {
+        for beforeIntent in [true, false] {
+            let machine = Machine(try Fixture.plan())
+            machine.editAfterBackup = beforeIntent
+            machine.concurrentEdit = !beforeIntent
+            let report = evaluate(machine)
+            XCTAssertEqual(report.exitCode, 14)
+            if beforeIntent { XCTAssertTrue(machine.intents.isEmpty) }
+            XCTAssertNil(machine.journal?.pending)
+            let args = ["run", "--resume", report.operationID.uuidString, "--execute"]
+            let resumed = MigrationCLI.evaluate(args, probe: machine) { _ in { _, _ in machine } }
+            XCTAssertEqual(resumed.exitCode, 14)
+            XCTAssertEqual(machine.current, machine.plan.states[1])
+            XCTAssertFalse(machine.events.contains { $0.hasPrefix("undo:") || $0.hasPrefix("write:") })
+        }
+    }
+
+    func testODPreviousValuesRequireExactPresenceTypeOrderAndBytes() throws {
+        let values = [Fixture.hash, Fixture.token]
+        let fields = values.map(Field.string)
+        try LocalRecordWriter.checkPrevious(values, expected: fields)
+        try LocalRecordWriter.checkPrevious(nil, expected: nil)
+        try LocalRecordWriter.checkPrevious([Data([1])], expected: [.data(Data([1]))])
+        for invalid: Any? in [nil, [], Array(values.reversed()), values + ["extra"], [42, Fixture.token]] {
+            XCTAssertThrowsError(try LocalRecordWriter.checkPrevious(invalid, expected: fields))
+        }
+        XCTAssertThrowsError(try LocalRecordWriter.checkPrevious(["restored externally"], expected: nil))
+        XCTAssertThrowsError(try LocalRecordWriter.checkPrevious([Data([2])], expected: [.data(Data([1]))]))
+        XCTAssertThrowsError(try LocalRecordWriter.checkPrevious(["e\u{301}"], expected: [.string("é")]))
     }
 
     func testConcurrentEditAndBoundarySyncFailure() throws {

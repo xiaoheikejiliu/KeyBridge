@@ -114,7 +114,7 @@ final class LocalTransaction: MigrationTransaction {
                 try perform(.remove(user, key))
             } else {
                 guard let values = to.attributes[key], !values.isEmpty else { throw MigrationFailure.conflict }
-                try LocalRecordWriter.replace(key, with: values, id: from.id, auth: auth)
+                try LocalRecordWriter.replace(key, expected: from.attributes[key], with: values, id: from.id, auth: auth)
             }
         }
     }
@@ -127,13 +127,21 @@ final class LocalTransaction: MigrationTransaction {
     }
 }
 
-private enum LocalRecordWriter {
-    static func replace(_ key: Attribute, with values: [Field], id: Identity, auth: WriteAuthorization) throws {
-        let node = try ODNode(session: ODSession.default(), name: "/Local/Default")
-        let record = try node.record(withRecordType: kODRecordTypeUsers, name: id.user,
-                                     attributes: [kODAttributeTypeGUID, kODAttributeTypeRecordName])
-        guard let ids = try record.values(forAttribute: kODAttributeTypeGUID) as? [String], ids.count == 1,
-              UUID(uuidString: ids[0]) == id.guid, record.recordName == id.user else { throw Block.drift }
+enum LocalRecordWriter {
+    static func checkPrevious(_ raw: Any?, expected: [Field]?) throws {
+        guard let raw else {
+            guard expected == nil else { throw Block.drift }
+            return
+        }
+        guard let items = raw as? [Any], let expected, items.count == expected.count else { throw Block.drift }
+        for (item, old) in zip(items, expected) {
+            if let text = item as? String, old == .string(text) { continue }
+            if let bytes = item as? Data, old == .data(bytes) { continue }
+            throw Block.drift
+        }
+    }
+
+    static func replace(_ key: Attribute, expected: [Field]?, with values: [Field], id: Identity, auth: WriteAuthorization) throws {
         let payload: [Any] = values.map {
             switch $0 {
             case .string(let value): return value
@@ -141,6 +149,13 @@ private enum LocalRecordWriter {
             }
         }
         try auth.check()
+        let node = try ODNode(session: ODSession.default(), name: "/Local/Default")
+        let keys = [kODAttributeTypeGUID, kODAttributeTypeRecordName, key.rawValue]
+        let record = try node.record(withRecordType: kODRecordTypeUsers, name: id.user, attributes: keys)
+        let details = try record.recordDetails(forAttributes: keys)
+        guard let ids = details[kODAttributeTypeGUID] as? [String], ids.count == 1,
+              UUID(uuidString: ids[0]) == id.guid, record.recordName == id.user else { throw Block.drift }
+        try checkPrevious(details[key.rawValue], expected: expected)
         try record.setValue(payload, forAttribute: key.rawValue)
         try record.synchronize()
     }

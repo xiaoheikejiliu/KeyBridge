@@ -32,9 +32,10 @@ struct MigrationExecutor {
         do {
             for (index, step) in plan.steps.enumerated() {
                 let before = plan.states[index], after = plan.states[index + 1]
+                // An external edit must never acquire our pending intent. Check
+                // before saving, then again in case the durable sync took time.
+                guard try transaction.sample(before.id.user) == before else { throw Block.drift }
                 try transaction.save(Checkpoint(confirmed: index, pending: index + 1))
-                // Until we actually attempt the write, even a concurrent edit
-                // identical to our desired result must not be undone by us.
                 guard try transaction.sample(before.id.user) == before else { throw Block.drift }
                 point.pending = index + 1
                 try transaction.change(step, from: before, to: after, undo: false)
@@ -47,6 +48,8 @@ struct MigrationExecutor {
             point.phase = .localVerified
             try transaction.save(point)
             guard try transaction.sample(plan.before.id.user) == plan.converted else { throw Block.drift }
+        } catch Block.drift {
+            return stopForDrift(confirmed: point.confirmed)
         } catch {
             return compensate(plan, point)
         }
@@ -80,6 +83,13 @@ struct MigrationExecutor {
         } catch { return .manualIntervention }
     }
 
+    private func stopForDrift(confirmed: Int) -> Phase {
+        // Revoke any intent if the second sample or OD precondition failed.
+        // Resume must not take credit for another writer's matching value.
+        try? transaction.save(Checkpoint(phase: .manualIntervention, confirmed: confirmed))
+        return .manualIntervention
+    }
+
     private func compensate(_ plan: Plan, _ point: Checkpoint) -> Phase {
         do {
             let user = plan.before.id.user
@@ -87,10 +97,12 @@ struct MigrationExecutor {
             guard var index = plan.states.firstIndex(of: actual), point.accepts(index) else { return .manualIntervention }
             while index > 0 {
                 let before = plan.states[index], after = plan.states[index - 1]
+                guard try transaction.sample(user) == before else { return stopForDrift(confirmed: index) }
                 try transaction.save(Checkpoint(confirmed: index, pending: index - 1))
-                guard try transaction.sample(user) == before else { return .manualIntervention }
-                // A command error is not proof that the record is unchanged.
-                try? transaction.change(plan.steps[index - 1], from: before, to: after, undo: true)
+                guard try transaction.sample(user) == before else { return stopForDrift(confirmed: index) }
+                do { try transaction.change(plan.steps[index - 1], from: before, to: after, undo: true) }
+                catch Block.drift { return stopForDrift(confirmed: index) }
+                catch { /* A command error is not proof that the record is unchanged. */ }
                 guard try transaction.sample(user) == after else { return .manualIntervention }
                 index -= 1
                 try transaction.save(Checkpoint(confirmed: index))
