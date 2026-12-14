@@ -50,7 +50,11 @@ public struct DaemonClient: Sendable {
         defer { connection.invalidate() }
         connection.remoteObjectInterface = NSXPCInterface(with: KeyBridgeDaemonXPC.self)
         let session = ReplySlot(deadline: deadline)
-        connection.interruptionHandler = { session.disconnect() }
+        // 中断后 NSXPC 原可在下一条消息上重连；立即废弃，禁止预检后的口令发往新会话。
+        connection.interruptionHandler = { [weak connection] in
+            connection?.invalidate()
+            session.disconnect()
+        }
         connection.invalidationHandler = { session.disconnect() }
         connection.activate()
         guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in session.disconnect() }) as? KeyBridgeDaemonXPC
@@ -77,8 +81,12 @@ private final class ReplySlot: Sendable {
     init(deadline: DispatchTime) { self.deadline = deadline }
 
     func disconnect() {
-        state.withLock { $0.disconnected = true }
-        finish(.failure(KeyBridgeXPCError.disconnected))
+        let reply = state.withLock { state in
+            state.disconnected = true
+            defer { state.reply = nil }
+            return state.reply
+        }
+        reply?.resume(throwing: KeyBridgeXPCError.disconnected)
     }
 
     private func finish(_ result: Result<Data?, any Error>) {

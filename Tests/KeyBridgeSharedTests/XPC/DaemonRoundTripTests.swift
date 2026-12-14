@@ -66,7 +66,38 @@ private func assertWiped(_ buffers: [SecureBuffer]) {
     }
 }
 
+/// 在激活时同步模拟系统中断，检查处理器返回前已废弃连接，而非仅靠 request 的 defer。
+private final class InterruptedConnection: NSXPCConnection {
+    private var invalidated = false
+
+    override func activate() {
+        super.activate()
+        interruptionHandler?()
+        XCTAssertTrue(invalidated)
+    }
+
+    override func invalidate() {
+        invalidated = true
+        super.invalidate()
+    }
+}
+
 final class DaemonRoundTripTests: XCTestCase {
+    func testInterruptionImmediatelyInvalidatesAndNeverReconnects() async {
+        let server = AnonymousServer()
+        defer { server.listener.invalidate() }
+        let endpoint = server.listener.endpoint
+        let attempts = OSAllocatedUnfairLock(initialState: 0)
+        let client = DaemonClient(timeout: 1) {
+            attempts.withLock { $0 += 1 }
+            return InterruptedConnection(listenerEndpoint: endpoint)
+        }
+        do { try await change(client, username: "alice"); XCTFail() }
+        catch { XCTAssertEqual(error as? KeyBridgeXPCError, .disconnected) }
+        XCTAssertEqual(attempts.withLock { $0 }, 1)
+        XCTAssertTrue(server.accounts.captured.withLock { $0.isEmpty })
+    }
+
     func testAnonymousPingHealthAndSync() async throws {
         let server = AnonymousServer()
         defer { server.listener.invalidate() }
