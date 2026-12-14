@@ -28,6 +28,7 @@ public enum AuditErrorCode: String, Codable, CaseIterable, Sendable {
     case invalidConfiguration, authenticationFailed, policyRejected, directoryUnavailable
     case networkUnavailable, timedOut, localAccountFailed, syncFailed, migrationFailed
     case authDBMismatch, selfHealFailed, unauthorizedCaller, rateLimited, internalFailure
+    case fileVaultVerificationFailed, fileVaultRefreshFailed, keychainNotUpdated
 }
 
 /// An outbound-only model. The original metadata is not retained, even in memory by the collector.
