@@ -22,10 +22,10 @@ private final class DaemonListenerDelegate: NSObject, NSXPCListenerDelegate {
     }
 }
 
-/// 只读巡检。未授予修复权限时，发现漂移只上报，不改动系统认证链。
-private func startHealthMonitoring(aggregator: MDMHealthAggregator) -> Task<Void, Never> {
+/// 共用巡检器，不因配置切换而并行启动第二个写者。
+private func startHealthMonitoring(aggregator: MDMHealthAggregator, gate: AuthDBRepairGate) -> Task<Void, Never> {
     Task.detached(priority: .utility) {
-        let watchdog = AuthDBWatchdog(authorization: nil)
+        let watchdog = AuthDBWatchdog(managedGate: gate)
         await watchdog.run { event in
             guard event.status != .cancelled else { return }
             let failure: AuditErrorCode? = switch event.status {
@@ -70,8 +70,11 @@ do {
     listener.delegate = delegate
     listener.activate()
     KeyBridgeLog.record(.started, category: .xpc)
-    let monitoring = startHealthMonitoring(aggregator: aggregator)
-    withExtendedLifetime((listener, delegate, monitoring)) { dispatchMain() }
+    let store = ConfigStore(managedOnly: true)
+    let gate = AuthDBRepairGate()
+    store.start { gate.update($0) }
+    let monitoring = startHealthMonitoring(aggregator: aggregator, gate: gate)
+    withExtendedLifetime((listener, delegate, store, monitoring)) { dispatchMain() }
 } catch {
     fail("KeyBridgeDaemon 初始化失败")
 }

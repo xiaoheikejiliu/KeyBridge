@@ -7,6 +7,7 @@ private enum FixtureError: Error { case failed }
 
 private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
     enum Fault { case read, denied, write, failedAfterCommit, signatureChanged, concurrentChange, ignored, lostMetadata }
+    private let gate: AuthDBRepairGate?
     private let failure: SystemPluginSignatureVerifier.Failure?
     var verifier: any PluginSignatureVerifier { self }
     let steps = OSAllocatedUnfairLock(initialState: [String]())
@@ -16,7 +17,8 @@ private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
     let writes = OSAllocatedUnfairLock(initialState: 0)
 
     init(_ data: Data = ConsoleFixture.xml(), fault: Fault? = nil,
-         failure: SystemPluginSignatureVerifier.Failure? = nil) {
+         failure: SystemPluginSignatureVerifier.Failure? = nil, gate: AuthDBRepairGate? = nil) {
+        self.gate = gate
         self.failure = failure
         self.fault = fault
         xml = OSAllocatedUnfairLock(initialState: data)
@@ -39,6 +41,7 @@ private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
     }
 
     func requireWriteAccess() throws {
+        try gate?.withAuthorization {}
         if fault == .denied { throw AuthDBCommandRunner.Failure.unauthorized }
     }
 
@@ -82,6 +85,36 @@ private final class InspectionClock: RenewalClock {
 
 final class AuthDBWatchdogTests: XCTestCase {
     private typealias F = ConsoleFixture
+
+    func testManagedGateChangesWithoutRestartAndRevokesOnInvalidSnapshot() async throws {
+        let credential = OSAllocatedUnfairLock(initialState: true)
+        let gate = AuthDBRepairGate { credential.withLock { $0 } }
+        let runner = FakeConsole(gate: gate)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: try temporaryRoot(self).appendingPathComponent("backup"))
+        func snapshot(_ values: [String: Any], forced: Bool = true) -> ConfigSnapshot {
+            let parsed = KeyBridgeConfig.parse(values)
+            return .init(config: parsed.config, forcedKeys: forced ? [.authDBRepairEnabled] : [], issues: parsed.issues)
+        }
+        let enabled = snapshot(["authDBRepairEnabled": true])
+        let disabled = snapshot(["authDBRepairEnabled": false])
+        let failed = snapshot(["authDBRepairEnabled": true, "ldapsPort": -1])
+        let local = snapshot(["authDBRepairEnabled": true], forced: false)
+        for (input, uid, status): (ConfigSnapshot, uid_t, AuthDBHealthSnapshot.Status) in [
+            (enabled, 0, .healed), (disabled, 0, .writeDenied), (enabled, 0, .healed),
+            (failed, 0, .writeDenied), (local, 0, .writeDenied), (enabled, 501, .writeDenied)
+        ] {
+            runner.simulateOTA()
+            gate.update(input, euid: uid)
+            let event = await watchdog.checkNow()
+            XCTAssertEqual(event.status, status)
+            if status == .writeDenied { XCTAssertNil(event.snapshotPath) }
+        }
+        gate.update(enabled, euid: 0)
+        credential.withLock { $0 = false }
+        let revoked = await watchdog.checkNow()
+        XCTAssertEqual(revoked.status, .writeDenied)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 2)
+    }
 
     func testBadSignatureOrPathBlocksBeforeAnyWriteEvenWhenChainHealthy() async throws {
         let root = try temporaryRoot(self)

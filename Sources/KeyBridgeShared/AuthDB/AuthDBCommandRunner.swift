@@ -54,10 +54,12 @@ struct AuthDBCommandRunner: AuthDBRunning {
     enum Failure: Error { case unauthorized, signatureBlocked, conflict, commandFailed, uncertainWrite }
     private enum Command { case read, write(Data) }
     let authorization: AuthDBWriteAuthorization?
+    var managedGate: AuthDBRepairGate? = nil
     var verifier: any PluginSignatureVerifier { SystemPluginSignatureVerifier() }
 
     func requireWriteAccess() throws {
         // 已签发令牌不能延长被撤销的管理授权。
+        if let managedGate { return try managedGate.withAuthorization {} }
         guard authorization != nil, geteuid() == 0, AuthDBWriteAuthorization.fromManagedPolicy() != nil else {
             throw Failure.unauthorized
         }
@@ -81,7 +83,6 @@ struct AuthDBCommandRunner: AuthDBRunning {
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = pipe
         case .write:
-            guard geteuid() == 0, authorization != nil else { throw Failure.unauthorized }
             try Task.checkCancellation()
             process.arguments = ["authorizationdb", "write", "system.login.console"]
             process.standardInput = pipe
@@ -91,7 +92,15 @@ struct AuthDBCommandRunner: AuthDBRunning {
             }
         }
 
-        do { try process.run() } catch { throw Failure.commandFailed }
+        @Sendable func launch() throws {
+            do { try process.run() } catch { throw Failure.commandFailed }
+        }
+        switch command {
+        case .read: try launch()
+        case .write:
+            if let managedGate { try managedGate.withAuthorization(launch) }
+            else { try requireWriteAccess(); try launch() }
+        }
         let timeout = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
         defer { timeout.cancel() }
