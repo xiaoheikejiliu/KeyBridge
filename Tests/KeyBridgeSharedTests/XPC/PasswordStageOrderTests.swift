@@ -3,7 +3,7 @@ import os
 @testable import KeyBridgeShared
 
 /// 两个编排器使用真实 DaemonClient / DaemonEndpoint；仅替换会接触系统账号、钥匙串或磁盘的后端。
-private struct SessionStages: KerberosClient, LoginKeychainService, LocalPasswordVerifier, KeychainSyncAdapter, FileVaultTokenVerifier {
+private struct SessionStages: KerberosClient, LoginKeychainService, LocalPasswordVerifier, KeychainSyncAdapter, GUIDBoundFileVaultVerifier {
     let calls: OSAllocatedUnfairLock<[String]>
     let vault: FileVaultStatus
 
@@ -17,8 +17,13 @@ private struct SessionStages: KerberosClient, LoginKeychainService, LocalPasswor
         oldPassword.wipe(); newPassword.wipe()
     }
     func verifyAndPlan(username: String) -> FileVaultStatus {
+        XCTFail("改密后不能按用户名自举身份")
+        return .identityUnknown
+    }
+    func verifyBinding(username: String, originalGUID: UUID?) -> FileVaultStatus {
         calls.withLock { $0.append("FileVault") }
-        return vault
+        if let originalGUID { XCTAssertEqual(originalGUID, MockAccounts.guid) }
+        return originalGUID == MockAccounts.guid ? vault : .identityUnknown
     }
     func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) { XCTFail() }
     func verify(username: String, password: SecureBuffer) -> PasswordDrift { .drifted }
@@ -29,6 +34,21 @@ private struct SessionStages: KerberosClient, LoginKeychainService, LocalPasswor
 }
 
 final class PasswordStageOrderTests: XCTestCase {
+    func testLocalUpdaterReturnsCommittedRecordsGUIDToFinalStage() async throws {
+        let accounts = MockAccounts()
+        let stages = SessionStages(calls: accounts.stages, vault: .membershipVerified)
+        let coordinator = CredentialSyncCoordinator(detector: .init(verifier: stages),
+            updater: LocalAccountPasswordUpdater(accounts: accounts), keychain: stages, fileVault: stages)
+        var a: [UInt8] = [1, 2, 3], b = [UInt8](repeating: 4, count: 128)
+        let old = try SecureBuffer(consuming: &a), new = try SecureBuffer(consuming: &b)
+        let result = await coordinator.synchronize(username: "alice", newPassword: new, oldPassword: old)
+        XCTAssertEqual(result.odStatus, .updated)
+        XCTAssertEqual(result.keychainStatus, .reencrypted)
+        XCTAssertEqual(result.fileVaultStatus, .membershipVerified)
+        XCTAssertEqual(stages.calls.withLock { $0 }, ["OD", "Keychain", "FileVault"])
+        for buffer in [old, new] { XCTAssertTrue(buffer.withUnsafeBytes { $0.allSatisfy { $0 == 0 } }) }
+    }
+
     func testAgentAndCoordinatorFinishKeychainBeforeVaultAndNeverReplayOD() async throws {
         for agent in [true, false] {
             for vault: FileVaultStatus in [.membershipVerified, .statusUnknown] {
@@ -57,7 +77,7 @@ final class PasswordStageOrderTests: XCTestCase {
                     let result = await coordinator.synchronize(username: "alice", newPassword: new, oldPassword: old)
                     XCTAssertEqual(result.odStatus, .updated)
                     XCTAssertEqual(result.keychainStatus, .reencrypted)
-                    XCTAssertEqual(result.fileVaultStatus, vault)
+                    XCTAssertEqual(result.fileVaultStatus, .identityUnknown)
                 }
                 XCTAssertEqual(session.calls.withLock { $0 }, ["OD", "Keychain", "FileVault"])
                 for buffer in [old, new] { XCTAssertTrue(buffer.withUnsafeBytes { $0.allSatisfy { $0 == 0 } }) }

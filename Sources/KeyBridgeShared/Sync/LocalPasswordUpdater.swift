@@ -10,6 +10,25 @@ public enum LocalUpdateError: Error, Equatable {
     case oldPasswordRequired, rejected, timedOut, disconnected, outcomeUnknown
 }
 
+/// 进程内更新器：只转发 changePassword 在同一条记录上采集的 GUID，不按短名补查。
+struct LocalAccountPasswordUpdater: LocalPasswordUpdater {
+    let accounts: any LocalAccountService
+
+    init(accounts: any LocalAccountService = OpenDirectoryLocalAccountService()) { self.accounts = accounts }
+
+    func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer) async throws(LocalUpdateError) -> UUID? {
+        defer { oldPassword?.wipe(); newPassword.wipe() }
+        guard let oldPassword else { throw .oldPasswordRequired }
+        guard !Task.isCancelled else { throw .timedOut }
+        do {
+            var originalGUID: UUID?
+            try accounts.changePassword(username: username, callerUID: geteuid(), oldPassword: oldPassword,
+                                        newPassword: newPassword) { originalGUID = $0 }
+            return originalGUID
+        } catch { throw .rejected }
+    }
+}
+
 extension DaemonClient: LocalPasswordUpdater {
     public func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer) async throws(LocalUpdateError) -> UUID? {
         defer { oldPassword?.wipe(); newPassword.wipe() }
