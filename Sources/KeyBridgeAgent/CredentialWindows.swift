@@ -91,7 +91,9 @@ private struct CredentialForm: View {
             Text(action.title).font(.title2.bold())
             Text("域：\(config.kerberosRealm ?? "未配置")").foregroundStyle(.secondary)
             if submitted {
-                if model.state.isBusy {
+                if action != .login, let review = model.state.writeReview {
+                    Text(review.message).fixedSize(horizontal: false, vertical: true)
+                } else if model.state.isBusy {
                     ProgressView("正在处理，请勿重复提交…")
                 } else if let result = model.state.lastResult {
                     Text(result.message).fixedSize(horizontal: false, vertical: true)

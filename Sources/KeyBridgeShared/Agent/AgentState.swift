@@ -7,6 +7,12 @@ public protocol NotificationDispatcher: Sendable {
 public enum AgentAction: Sendable, CaseIterable { case login, changePassword, manualSync }
 public enum AgentIcon: Sendable { case normal, warning, expired, unknown }
 
+/// 跨账号保留已移交的写操作结果，不能用新账号的登录状态代替。
+public enum WriteReview: Equatable, Sendable {
+    case pending
+    case completed(AgentPasswordResult)
+}
+
 /// 唯一对 UI 发布的快照，不包含主体、目录属性、底层错误或凭据。
 public struct AgentState: Equatable, Sendable {
     public internal(set) var config = KeyBridgeConfig()
@@ -18,6 +24,7 @@ public struct AgentState: Equatable, Sendable {
     public internal(set) var lastSyncResult: AgentPasswordResult?
     public internal(set) var lastResult: AgentPasswordResult?
     public internal(set) var isBusy = false
+    public internal(set) var writeReview: WriteReview?
 
     public var daysRemaining: Int? {
         switch passwordStatus {

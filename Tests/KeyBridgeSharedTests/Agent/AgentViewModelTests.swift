@@ -31,6 +31,15 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
     private var reject = false
     private var blocked: CheckedContinuation<Void, Never>?
     private(set) var writes: [String] = []
+    private var delayWrite = false
+    private var delayedReply: CheckedContinuation<Void, Error>?
+    var writing: Bool { delayedReply != nil }
+    func delayDaemon() { delayWrite = true }
+    func finishWrite(success: Bool) {
+        if success { delayedReply?.resume() }
+        else { delayedReply?.resume(throwing: KeyBridgeXPCError.timedOut) }
+        delayedReply = nil
+    }
     var loginBlocked: Bool { blocked != nil }
     func releaseLogin() {
         blocked?.resume()
@@ -63,10 +72,13 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
         if reject { throw NSError(domain: "hidden-user hidden-credential", code: 1) }
     }
     func renewIfNeeded(threshold: TimeInterval) async throws -> Bool { false }
-    func changePassword(principal: String, old: SecureBuffer, new: SecureBuffer) async throws {}
+    func changePassword(principal: String, old: SecureBuffer, new: SecureBuffer) async throws {
+        writes.append("AD")
+    }
     func health() async throws -> DaemonHealth { .init(version: "hidden-user", isRoot: true) }
     func syncLocalPassword(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) async throws {
         writes.append("daemon")
+        if delayWrite { try await withCheckedThrowingContinuation { delayedReply = $0 } }
     }
     func changePassword(old: SecureBuffer, new: SecureBuffer) async throws { writes.append("keychain") }
 }
@@ -136,9 +148,47 @@ final class AgentViewModelTests: XCTestCase {
         try await eventually { !vm.state.isBusy && old.withUnsafeBytes { $0.allSatisfy { $0 == 0 } } }
         XCTAssertTrue(next.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
         XCTAssertFalse(vm.state.config.allowManualSync)
+        XCTAssertNil(vm.state.writeReview)
         let writes = await session.writes
         XCTAssertEqual(writes, [])
         XCTAssertNil(vm.state.lastSyncAt)
+    }
+
+    func testSubmittedChangeSurvivesPolicyChangeAndNewLoginWithoutResubmission() async throws {
+        for success in [true, false] {
+            let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+            let (vm, store) = model(session, clock, policy)
+            defer { vm.stop() }
+            await session.delayDaemon()
+            let next = try input(), old = try input()
+            vm.submit(.changePassword, username: "first", config: vm.state.config, password: next, old: old)
+            try await eventually { await session.writing }
+            policy.manual = false
+            store.reload()
+            XCTAssertNil(vm.state.lastResult)
+            XCTAssertEqual(vm.state.writeReview, .pending)
+            vm.acknowledgeWriteReview()
+            XCTAssertEqual(vm.state.writeReview, .pending)
+            vm.submit(.login, username: "second", config: vm.state.config, password: try input())
+            try await eventually { await session.accounts.last == "second" && vm.state.lastResult == .loggedIn }
+            await session.finishWrite(success: success)
+            let partial: AgentPasswordResult = success ? .keychainNotUpdated : .localSyncUnconfirmed(domainChanged: true)
+            try await eventually { vm.state.writeReview == .completed(partial) }
+            let retry = try input(), previous = try input()
+            vm.submit(.changePassword, username: "first", config: vm.state.config, password: retry, old: previous)
+            XCTAssertFalse(vm.state.isBusy)
+            XCTAssertEqual(vm.state.lastResult, .loggedIn)
+            XCTAssertNil(vm.state.lastSyncResult)
+            XCTAssertNil(vm.state.lastSyncAt)
+            let writes = await session.writes, accounts = await session.accounts
+            XCTAssertEqual(writes, ["AD", "daemon"])
+            XCTAssertEqual(accounts.last, "second")
+            for buffer in [old, next, retry, previous] {
+                XCTAssertTrue(buffer.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
+            }
+            vm.acknowledgeWriteReview()
+            XCTAssertNil(vm.state.writeReview)
+        }
     }
 
     func testLateLoginCannotReplaceNewResultOrMonitoredAccount() async throws {

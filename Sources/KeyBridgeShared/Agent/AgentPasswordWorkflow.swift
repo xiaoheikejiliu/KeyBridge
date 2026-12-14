@@ -22,9 +22,12 @@ public struct AgentPasswordWorkflow: Sendable {
     private let daemon: any AgentDaemonService
     private let keychain: any LoginKeychainService
     private let localUsername: String
+    private let beforeWrite: @MainActor @Sendable () throws -> Void
 
     public init(config: KeyBridgeConfig, kerberos: any KerberosClient, daemon: any AgentDaemonService,
-                keychain: any LoginKeychainService, localUsername: String = NSUserName()) {
+                keychain: any LoginKeychainService, localUsername: String = NSUserName(),
+                beforeWrite: @escaping @MainActor @Sendable () throws -> Void = {}) {
+        self.beforeWrite = beforeWrite
         self.config = config
         self.kerberos = kerberos
         self.daemon = daemon
@@ -50,7 +53,9 @@ public struct AgentPasswordWorkflow: Sendable {
         let reconciler = PasswordChangeReconciler(client: kerberos, timeout: config.networkTimeout)
         do {
             let resolution = try await withCopies(old, new) { previous, next in
-                try await reconciler.changeAndReconcile(principal: principal, old: previous, new: next)
+                // 保守地在移交改密请求前标记：此后取消不能视作回滚。
+                try await beforeWrite()
+                return try await reconciler.changeAndReconcile(principal: principal, old: previous, new: next)
             }
             guard resolution.allowsLocalSync else {
                 if case let .indeterminate(reason) = resolution { return .indeterminate(reason) }
@@ -81,6 +86,8 @@ public struct AgentPasswordWorkflow: Sendable {
     private func sync(_ old: SecureBuffer, _ new: SecureBuffer, domainChanged: Bool) async -> AgentPasswordResult {
         do {
             try await withCopies(old, new) { previous, next in
+                try await beforeWrite()
+                try Task.checkCancellation()
                 try await daemon.syncLocalPassword(username: localUsername, oldPassword: previous, newPassword: next)
             }
         } catch {

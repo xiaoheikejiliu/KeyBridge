@@ -32,12 +32,19 @@ private struct AgentMenu: View {
         Divider()
         Text("上次成功同步：\(state.lastSyncAt?.formatted(date: .numeric, time: .shortened) ?? "本次会话尚无记录")")
         if let sync = state.lastSyncResult { Text("上次同步：\(sync.message)") }
+        if let review = state.writeReview {
+            Text(review.message)
+            if case .completed = review {
+                Button("我已核实上次写入结果") { model.acknowledgeWriteReview() }
+            }
+        }
         if state.isBusy { Text("正在处理，请稍候…") }
         else if let result = state.lastResult, result != state.lastSyncResult { Text(result.message) }
         Divider()
         ForEach(AgentAction.allCases, id: \.self) { action in
             Button(action.title) { windows.open(action, model: model) }
                 .disabled(state.isBusy || state.config.kerberosRealm == nil ||
+                          (action != .login && state.writeReview != nil) ||
                           (action == .manualSync && !state.config.allowManualSync))
         }
         Button("立即刷新") { model.refresh() }.disabled(state.isBusy)
@@ -45,7 +52,7 @@ private struct AgentMenu: View {
         Button("退出 KeyBridge") {
             model.stop()
             NSApplication.shared.terminate(nil)
-        }.disabled(state.isBusy)
+        }.disabled(state.isBusy || state.writeReview == .pending)
     }
 }
 
@@ -102,6 +109,15 @@ extension AgentAction {
         case .login: "登录域账号"
         case .changePassword: "修改域密码"
         case .manualSync: "手动同步密码"
+        }
+    }
+}
+
+extension WriteReview {
+    var message: String {
+        switch self {
+        case .pending: "上次写入已提交，结果待核实，请勿重复改密或同步。"
+        case .completed(let result): "请核实上次写入：\(result.message)"
         }
     }
 }

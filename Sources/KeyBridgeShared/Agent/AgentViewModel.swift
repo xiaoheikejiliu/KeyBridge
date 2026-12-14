@@ -17,6 +17,8 @@ public final class AgentViewModel: ObservableObject {
     private var subscriptions: [Task<Void, Never>] = []
     private var operation: Task<Void, Never>?
     private var generation: UInt64 = 0
+    // 一次只允许一笔未核实的写入；新账号登录不会接管或清除此记录。
+    private var writeToken: UInt64?
     private var expiryTask: Task<Void, Never>?
     private var expiryClock: ExpiryRefreshClock?
     private var expiryScope: ExpiryScope?
@@ -70,11 +72,13 @@ public final class AgentViewModel: ObservableObject {
 
     private func invalidateOperation() {
         guard let operation else { return }
+        let submitted = writeToken == generation
         generation += 1
         operation.cancel()
         self.operation = nil
+        if submitted { state.writeReview = .pending }
+        else { state.lastResult = .cancelled }
         state.isBusy = false
-        state.lastResult = .cancelled
     }
 
     private func apply(_ snapshot: ConfigSnapshot) {
@@ -168,6 +172,10 @@ public final class AgentViewModel: ObservableObject {
     public func submit(_ action: AgentAction, username: String, config: KeyBridgeConfig,
                        password: SecureBuffer, old: SecureBuffer? = nil) {
         store.reload()
+        guard action == .login || state.writeReview == nil else {
+            password.wipe(); old?.wipe()
+            return
+        }
         guard !stopped, !state.isBusy, config == state.config, let realm = config.kerberosRealm else {
             password.wipe(); old?.wipe()
             if !state.isBusy { state.lastResult = .unavailable }
@@ -184,7 +192,11 @@ public final class AgentViewModel: ObservableObject {
         let token = generation
         state.isBusy = true
         state.lastResult = nil
-        let workflow = AgentPasswordWorkflow(config: config, kerberos: client, daemon: daemon(config), keychain: keychain)
+        let workflow = AgentPasswordWorkflow(config: config, kerberos: client, daemon: daemon(config), keychain: keychain) { [weak self] in
+            // 与配置回调在同一执行器上确定提交顺序，失效请求不得越过写入边界。
+            guard let self, token == generation, !Task.isCancelled else { throw CancellationError() }
+            writeToken = token
+        }
         operation = Task { [weak self] in
             let result: AgentPasswordResult
             switch (action, old) {
@@ -199,9 +211,28 @@ public final class AgentViewModel: ObservableObject {
                 result = .invalidInput
             }
             // 原生操作可能忽略取消并迟到；不能清除新任务、覆盖结果或切换监视账号。
-            guard let self, token == generation else { return }
+            guard let self else { return }
+            if writeToken == token {
+                writeToken = nil
+                if token != generation {
+                    state.writeReview = .completed(result)
+                    return
+                }
+                switch result {
+                case .indeterminate, .localSyncUnconfirmed, .keychainNotUpdated:
+                    state.writeReview = .completed(result)
+                default: break
+                }
+            }
+            guard token == generation else { return }
             finish(action, result: result, username: username)
         }
+    }
+
+    /// 仅在用户核实结果后解除写入限制，在途操作不可跳过。
+    public func acknowledgeWriteReview() {
+        guard case .completed = state.writeReview else { return }
+        state.writeReview = nil
     }
 
     private func recheckManualPolicy() -> Bool {
