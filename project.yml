@@ -45,3 +45,16 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.migrator
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+  KeyBridgeAuthPlugin:
+    templates: [KeyBridgeProduct]
+    type: bundle
+    sources: [Sources/KeyBridgeAuthPlugin]
+    dependencies:
+      - sdk: Security.framework
+      - sdk: SecurityInterface.framework
+    settings:
+      base:
+        PRODUCT_NAME: KeyBridgeAuth
+        WRAPPER_EXTENSION: bundle
+        PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.authplugin
+
