@@ -153,13 +153,22 @@ public final class AgentViewModel: ObservableObject {
             switch (action, old) {
             case (.login, nil): result = await workflow.login(principal: principal, password: password)
             case (.changePassword, let old?): result = await workflow.changePassword(principal: principal, old: old, new: password)
-            case (.manualSync, let old?): result = await workflow.manualSync(principal: principal, oldLocal: old, newDomain: password)
+            case (.manualSync, let old?):
+                result = await workflow.manualSync(principal: principal, oldLocal: old, newDomain: password) { [weak self] in
+                    await self?.recheckManualPolicy() == true
+                }
             default:
                 password.wipe(); old?.wipe()
                 result = .invalidInput
             }
             self?.finish(action, result: result, username: username, realm: realm)
         }
+    }
+
+    private func recheckManualPolicy() -> Bool {
+        guard !stopped, !Task.isCancelled else { return false }
+        store.reload()
+        return store.current.config.allowManualSync
     }
 
     private func finish(_ action: AgentAction, result: AgentPasswordResult, username: String, realm: String) {

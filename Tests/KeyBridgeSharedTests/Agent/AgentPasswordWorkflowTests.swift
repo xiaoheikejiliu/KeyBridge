@@ -53,6 +53,11 @@ private actor Trace: KerberosClient, AgentDaemonService, LoginKeychainService {
         // 故意不清零，验证编排层兜底。
     }
 
+    func denyManualSync() -> Bool {
+        record("policy")
+        return false
+    }
+
     func check(_ expected: [String]) {
         XCTAssertEqual(calls, expected)
         XCTAssertTrue(buffers.allSatisfy(isWiped))
@@ -82,7 +87,7 @@ final class AgentPasswordWorkflowTests: XCTestCase {
         let old = try buffer(1), new = try buffer(2)
         let result = await Task {
             if manual != nil {
-                return await workflow.manualSync(principal: "fixture@TEST", oldLocal: old, newDomain: new)
+                return await workflow.manualSync(principal: "fixture@TEST", oldLocal: old, newDomain: new) { true }
             }
             return await workflow.changePassword(principal: "fixture@TEST", old: old, new: new)
         }.value
@@ -110,6 +115,19 @@ final class AgentPasswordWorkflowTests: XCTestCase {
         try await run(.success, manual: false, expected: .manualSyncDisabled, calls: [])
         try await run(.denied, manual: true, expected: .authenticationFailed, calls: ["TGT-new"])
         try await run(.success, manual: true, expected: .synced, calls: ["TGT-new", "daemon", "keychain"])
+    }
+
+    func testPolicyRevokedAfterTGTStopsBeforeLocalWrite() async throws {
+        let trace = Trace(.success)
+        let config = KeyBridgeConfig.parse(["allowManualSync": true]).config
+        let workflow = AgentPasswordWorkflow(config: config, kerberos: trace, daemon: trace, keychain: trace)
+        let old = try buffer(1), new = try buffer(2)
+        let result = await workflow.manualSync(principal: "fixture@TEST", oldLocal: old, newDomain: new) {
+            await trace.denyManualSync()
+        }
+        XCTAssertEqual(result, .manualSyncDisabled)
+        XCTAssertTrue(isWiped(old) && isWiped(new))
+        await trace.check(["TGT-new", "policy"])
     }
 
     func testLoginAndPreCancelledChange() async throws {

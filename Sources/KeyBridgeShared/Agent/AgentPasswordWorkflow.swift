@@ -61,7 +61,9 @@ public struct AgentPasswordWorkflow: Sendable {
         return await sync(old, new, domainChanged: true)
     }
 
-    public func manualSync(principal: String, oldLocal: SecureBuffer, newDomain: SecureBuffer) async -> AgentPasswordResult {
+    /// 不允许以提交时的静态快照代替写入前的实时授权。
+    public func manualSync(principal: String, oldLocal: SecureBuffer, newDomain: SecureBuffer,
+                           recheckPolicy: @Sendable () async -> Bool) async -> AgentPasswordResult {
         defer { oldLocal.wipe(); newDomain.wipe() }
         guard config.allowManualSync else { return .manualSyncDisabled }
         guard oldLocal !== newDomain else { return .invalidInput }
@@ -71,6 +73,8 @@ public struct AgentPasswordWorkflow: Sendable {
             let result = await login(principal: principal, password: probe)
             guard result == .loggedIn else { return result }
         } catch { return .unavailable }
+        guard await recheckPolicy() else { return .manualSyncDisabled }
+        guard !Task.isCancelled else { return .cancelled }
         return await sync(oldLocal, newDomain, domainChanged: false)
     }
 
