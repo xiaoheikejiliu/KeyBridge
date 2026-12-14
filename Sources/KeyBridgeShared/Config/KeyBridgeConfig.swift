@@ -18,6 +18,8 @@ public struct KeyBridgeConfig: Equatable, Sendable {
     public private(set) var ldapsHost: String?
     /// 空列表表示使用 SRV 自动发现。
     public private(set) var kdcOverrides: [String] = []
+    // 无效的显式策略不能与未指定策略混淆，更不能回落到 DNS。
+    private(set) var invalidKDCOverrides = false
     public private(set) var ldapsPort = 636
     public private(set) var passwordExpiryWarningDays = [14, 7, 3]
     /// 续期窗口与单次网络调用的最大等待时间，单位均为秒。
@@ -43,11 +45,12 @@ public struct KeyBridgeConfig: Equatable, Sendable {
         config.adDomain = field(.adDomain, hostRule, hostname)
         config.kerberosRealm = (field(.kerberosRealm, hostRule, hostname) ?? config.adDomain)?.uppercased()
         config.ldapsHost = field(.ldapsHost, hostRule, hostname)
-        config.kdcOverrides = field(.kdcOverrides, "须为有效主机名组成的数组") { raw in
+        config.kdcOverrides = field(.kdcOverrides, "须为有效 KDC 端点组成的数组") { raw in
             guard let hosts = raw as? [String] else { return nil }
-            let parsed = hosts.compactMap(DNSName.normalized)
+            let parsed = hosts.compactMap { KDCEndpoint($0)?.normalized }
             return parsed.count == hosts.count ? parsed : nil
         } ?? config.kdcOverrides
+        config.invalidKDCOverrides = issues.contains { $0.key == .kdcOverrides }
         config.ldapsPort = field(.ldapsPort, "端口须在 1–65535 内，禁用 389") { raw in
             guard let n = integer(raw), (1...65_535).contains(n), n != 389 else { return nil }
             return n

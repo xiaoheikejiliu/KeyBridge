@@ -33,15 +33,21 @@ public struct GSSKerberosClient: KerberosClient {
     private let lane: GSSCallLane
     private let clock: any RenewalClock
 
-    public init(principal: String, config: KeyBridgeConfig) throws {
-        try self.init(principal: principal, config: config, backend: AppleGSS(), lane: .shared, clock: SystemRenewalClock())
+    private let config: KeyBridgeConfig
+    private let routingVerifier: KerberosRoutingVerifier
+
+    public init(principal: String, config: KeyBridgeConfig, routingVerifier: KerberosRoutingVerifier = .init()) throws {
+        try self.init(principal: principal, config: config, backend: AppleGSS(), lane: .shared,
+                      clock: SystemRenewalClock(), routingVerifier: routingVerifier)
     }
 
-    init(principal: String, config: KeyBridgeConfig, backend: any GSSOperating, lane: GSSCallLane, clock: any RenewalClock) throws {
+    init(principal: String, config: KeyBridgeConfig, backend: any GSSOperating, lane: GSSCallLane, clock: any RenewalClock,
+         routingVerifier: KerberosRoutingVerifier = .init()) throws {
         guard let realm = config.kerberosRealm else { throw KerberosError.notConfigured }
         // 普通 AD realm 的原生 GSS 由系统 Kerberos 定位 KDC；LKDCHostname 不是通用主机覆盖项。
         // 禁止将管理员指定的主机列表静默降级为另一条系统路由。
-        guard config.kdcOverrides.isEmpty else { throw KerberosError.unsupportedKDCOverride }
+        try routingVerifier.verify(config: config)
+        self.routingVerifier = routingVerifier; self.config = config
         self.realm = realm
         self.principal = try Self.normalized(principal, realm: realm)
         self.timeout = networkBudget(config.networkTimeout)
@@ -53,7 +59,10 @@ public struct GSSKerberosClient: KerberosClient {
         defer { password.wipe() }
         guard try Self.normalized(principal, realm: realm) == self.principal else { throw KerberosError.invalidPrincipal }
         let secret = try GSSPassword(consuming: password)
-        try await lane.run(until: deadline) { try backend.acquire(self.principal, password: secret, beforeSubmit: $0) }
+        try await lane.run(until: deadline) { check in
+            try routingVerifier.verify(config: config)
+            try backend.acquire(self.principal, password: secret, beforeSubmit: check)
+        }
     }
 
     public func changePassword(principal: String, old: SecureBuffer, new: SecureBuffer) async throws {
@@ -62,11 +71,16 @@ public struct GSSKerberosClient: KerberosClient {
         guard try Self.normalized(principal, realm: realm) == self.principal else { throw KerberosError.invalidPrincipal }
         guard old !== new else { throw KerberosError.invalidPassword }
         let previous = try GSSPassword(consuming: old), next = try GSSPassword(consuming: new)
-        try await lane.run(until: deadline) { try backend.change(self.principal, old: previous, new: next, beforeSubmit: $0) }
+        try await lane.run(until: deadline) { check in
+            try routingVerifier.verify(config: config)
+            try backend.change(self.principal, old: previous, new: next, beforeSubmit: check)
+        }
     }
 
     public func ticketStatus() async throws -> TicketStatus {
-        try await lane.run(until: .now() + timeout) { _ in
+        try await lane.run(until: .now() + timeout) { check in
+            try routingVerifier.verify(config: config)
+            try check()
             guard let seconds = try backend.remainingLifetime(principal) else { return .missing }
             return seconds == 0 ? .expired : .valid(expiresAt: clock.now().addingTimeInterval(TimeInterval(seconds)))
         }
@@ -76,6 +90,8 @@ public struct GSSKerberosClient: KerberosClient {
     @discardableResult public func renewIfNeeded(threshold: TimeInterval) async throws -> Bool {
         guard threshold.isFinite, threshold > 0 else { throw KerberosError.invalidThreshold }
         return try await lane.run(until: .now() + timeout) { check in
+            try routingVerifier.verify(config: config)
+            try check()
             guard let seconds = try backend.remainingLifetime(principal), seconds > 0, TimeInterval(seconds) <= threshold else { return false }
             try check()
             try backend.renew(principal, beforeSubmit: check)

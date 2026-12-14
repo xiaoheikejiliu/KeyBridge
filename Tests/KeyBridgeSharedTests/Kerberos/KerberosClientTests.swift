@@ -80,12 +80,27 @@ final class KerberosClientTests: XCTestCase {
 
     func testNativeRouteDoesNotSilentlyIgnoreExplicitPin() {
         let config = KeyBridgeConfig.parse(["adDomain": "example.test", "kdcOverrides": ["pinned.example.test"]]).config
-        XCTAssertThrowsError(try GSSKerberosClient(principal: principal, config: config)) {
-            XCTAssertEqual($0 as? KerberosError, .unsupportedKDCOverride)
+        XCTAssertThrowsError(try GSSKerberosClient(principal: principal, config: config, routingVerifier: .init { [] })) {
+            XCTAssertEqual($0 as? KerberosError, .kdcRouteMismatch(expected: ["pinned.example.test"], actual: []))
         }
         XCTAssertThrowsError(try GSSKerberosClient(principal: principal, config: KeyBridgeConfig())) {
             XCTAssertEqual($0 as? KerberosError, .notConfigured)
         }
+    }
+
+    func testMatchingRouteAdmitsGSSButLaterDriftBlocksSubmission() async throws {
+        let config = KeyBridgeConfig.parse(["adDomain": "example.test", "kdcOverrides": ["dc"]]).config
+        let file = OSAllocatedUnfairLock(initialState: try KerberosConfigRenderer.render(config: config))
+        let fake = FakeGSS()
+        let api = try GSSKerberosClient(principal: principal, config: config, backend: fake, lane: GSSCallLane(),
+                                        clock: FixedClock(), routingVerifier: .init { [file.withLock { $0 }] })
+        try await api.acquireTGT(principal: principal, password: makeBuffer([65]))
+        file.withLock { $0 = $0.replacingOccurrences(of: "= dc", with: "= drift") }
+        let secret = try makeBuffer([65])
+        do { try await api.acquireTGT(principal: principal, password: secret); XCTFail() }
+        catch { XCTAssertEqual(error as? KerberosError, .kdcRouteMismatch(expected: ["dc"], actual: ["drift"])) }
+        assertWiped(secret)
+        XCTAssertEqual(fake.fieldLengths.withLock { $0 }, [1])
     }
 
     func testOnlyAnUnexpiredTicketInsideWindowIsRenewed() async throws {

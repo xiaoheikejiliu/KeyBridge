@@ -26,7 +26,7 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(issues.isEmpty)
         XCTAssertEqual(c.adDomain, "ad.example.test")
         XCTAssertEqual(c.kerberosRealm, "OTHER.EXAMPLE.TEST")
-        XCTAssertEqual(c.kdcOverrides, ["kdc.example.test"])
+        XCTAssertEqual(c.kdcOverrides, ["kdc.example.test."])
         XCTAssertEqual(c.ldapsPort, 1636)
         XCTAssertEqual(c.passwordExpiryWarningDays, [7, 3])
         XCTAssertEqual(c.ticketRenewThreshold, 60)
