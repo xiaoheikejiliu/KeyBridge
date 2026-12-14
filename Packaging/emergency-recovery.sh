@@ -18,7 +18,7 @@ case "${1---dry-run}" in
         printf '%s\n' 'DRY RUN：仅展示，不读取 AuthDB 或写入系统。' \
             "1. 验证 root 和安全模式；停用并卸载 ${service}。" \
             "2. 读取、校验并备份 ${right} 到 ${backups} 下的独立私有目录。" \
-            "3. 优先采用 ${snapshots} 中等价的受保护快照；否则仅移除精确的 KeyBridgeAuth:login，保留其余机制与顺序。" \
+            "3. 优先采用 ${snapshots} 中等价的受保护快照；否则仅移除精确的 KeyBridgeAuth:login 和 KeyBridgeAuth:apply,privileged，保留其余机制与顺序。" \
             "4. 回读比对规则；仅在成功确认不再引用插件后，将 ${plugin} 移到隔离目录。" \
             '5. 再次验证规则语法及内容。不会自动重启或恢复守护进程。'
         exit 0 ;;

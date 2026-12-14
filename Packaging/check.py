@@ -77,8 +77,10 @@ def check_plans(temp):
     run(build, '--dry-run', '--sign-app', ok=False)
     assert not output.exists()
     recovery = PACK / 'emergency-recovery.sh'
-    assert run(recovery) == run(recovery, '--dry-run')
-    assert 'DRY RUN' in run(recovery) and '/private/var/backups/KeyBridgeAuthDB' in run(recovery)
+    preview = run(recovery)
+    assert preview == run(recovery, '--dry-run')
+    assert 'DRY RUN' in preview and '/private/var/backups/KeyBridgeAuthDB' in preview
+    assert 'KeyBridgeAuth:login' in preview and 'KeyBridgeAuth:apply,privileged' in preview
     run(recovery, '--other', ok=False)
     print('PASS: 构建和回退 dry-run；无产物、无系统写入')
 
@@ -163,8 +165,15 @@ def check_recovery_files(temp):
     native = ['builtin:policy-banner', 'loginwindow:login', 'builtin:authenticate,privileged', 'Other:keep']
     base = {'class': 'evaluate-mechanisms', 'mechanisms': native, 'modified': 1.0, 'shared': True,
             'nested': {'preserved': b'\x01\x02'}}
-    before = fixture('before.plist', base | {'mechanisms': native[:1] + ['KeyBridgeAuth:login'] + native[1:] + ['KeyBridgeAuth:login']})
+    login, apply = 'KeyBridgeAuth:login', 'KeyBridgeAuth:apply,privileged'
+    before = fixture('before.plist', base | {'mechanisms': native[:2] + [login, apply] + native[2:]})
     target = temp / 'target.plist'
+    for i, chain in enumerate([[login] + native, native + [apply], [apply, login] + native + [login, apply]]):
+        residual = fixture(f'residual{i}.plist', base | {'mechanisms': chain})
+        assert rule('prepare', residual, target).strip() == 'remove'
+        assert plistlib.loads(target.read_bytes()) == base
+        rule('validate-target', target, residual)
+        rule('verify', residual, target, ok=False)
     assert rule('prepare', before, target).strip() == 'remove'
     assert plistlib.loads(target.read_bytes()) == base
     run('/usr/bin/plutil', '-lint', '--', target)
@@ -191,12 +200,17 @@ def check_recovery_files(temp):
     for i, changes in enumerate([
         {'class': 'allow'}, {'mechanisms': []}, {'mechanisms': 'not-an-array'},
         {'mechanisms': native + ['KeyBridgeAuth:login,privileged']}, {'mechanisms': native[2:]},
-        {'mechanisms': native + [False]},
+        {'mechanisms': native + [False]}, {'mechanisms': native + ['KeyBridgeAuth:apply']},
+        {'mechanisms': native + [apply + ',privileged']}, {'mechanisms': native + ['keybridgeauth:login']},
+        {'mechanisms': native + [login, apply, 'KeyBridgeAuth:other']},
+        {'mechanisms': native[::-1]}, {'mechanisms': native[:2]},
+        {'mechanisms': native + ['loginwindow:login,privileged']},
+        {'mechanisms': native + ['builtin:authenticate']}, {'mechanisms': native + ['builtin:authenticate,other']},
     ]):
         unsafe = fixture(f'unsafe{i}.plist', base | changes)
         rule('prepare', unsafe, target, ok=False)
         rule('validate-target', unsafe, before, ok=False)
-    print('PASS: 回退规则夹具（独立暂存、快照写入失败、最终目标校验和原生链保护）')
+    print('PASS: 回退规则夹具（双机制、残留项、快照、最终目标和原生双锚点保护）')
 
 
 if __name__ == '__main__':

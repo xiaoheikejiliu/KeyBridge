@@ -30,7 +30,7 @@
 
 默认运行 `emergency-recovery.sh` 只预览。需要实际回退时，先暂停 MDM 的重部署、自愈或后台服务重新启用策略，进入 macOS 安全模式，然后由授权管理员以 root 从受信、不可由普通用户修改的位置运行此脚本及同目录的 `authdb-recovery.js`（显式 `--execute`）。helper 须由 root 所有，不允许符号链接，且所在目录及其父目录须受 root 保护。脚本只处理当前启动系统，不适用于离线挂载卷或恢复环境。
 
-脚本优先采用 M10 的 `/private/var/backups/KeyBridgeAuthDB` 下的 root 私有快照（目录 `0700`、文件 `0600`）；须与精确移除 `KeyBridgeAuth:login` 后的当前规则等价。无可用快照时使用最小修改。无论选择哪条路径，均在写入前对最终提交文件重新校验 plist 语法、规则类型和机制。若规则无效、缺少原生登录锚点、有其他 KeyBridgeAuth 引用或回读不符，停止并保留备份，不猜测或重置 AuthDB。
+脚本优先采用 M10 的 `/private/var/backups/KeyBridgeAuthDB` 下的 root 私有快照（目录 `0700`、文件 `0600`）；须与精确移除 `KeyBridgeAuth:login` 和 `KeyBridgeAuth:apply,privileged` 后的当前规则等价。即使只残留其中一项或存在重复，也只移除这两种精确匹配项，保留其他机制的顺序。`loginwindow:login` 与 `builtin:authenticate` 必须各出现一次（可带 `,privileged`），且前者在先。无可用快照时使用最小修改。无论选择哪条路径，均在写入前对最终提交文件重新校验 plist 语法、规则类型和机制。若规则无效、缺少原生登录锚点、有其他 KeyBridgeAuth 引用或回读不符，停止并保留备份，不猜测或重置 AuthDB。
 
 工作记录、原始规则及隔离的插件保留在 `/private/var/db/KeyBridge-Recovery` 下。脚本不会自动恢复 Daemon、重新安装插件或重启。恢复后先验证本地管理员登录再恢复纳管；不要直接把包含故障插件引用的原规则写回。
 
