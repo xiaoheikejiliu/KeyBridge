@@ -10,6 +10,14 @@
     <array>
         <string>/Library/PrivilegedHelperTools/com.keybridge.daemon</string>
     </array>
+    <!-- AuthDB 看门狗须在登录窗口阶段运行：系统更新重置登录规则后，首次登录前即可自愈。 -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>MachServices</key>
     <dict>
         <key>com.keybridge.daemon.xpc</key>

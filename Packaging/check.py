@@ -46,6 +46,11 @@ def check_static():
     assert services['PayloadType'] == 'com.apple.servicemanagement'
     assert services['Rules'] == [{'RuleType': 'TeamIdentifier', 'RuleValue': 'HX9QCZ9RCK'}]
     print('PASS: PPPC 代码签名要求语法与后台服务精确 Schema')
+    daemon = plistlib.loads((PACK / 'com.keybridge.daemon.plist').read_bytes())
+    # AuthDB 看门狗须在登录窗口阶段就运行：OTA 重置规则后首次登录前即可自愈，不能等用户会话里的 Agent 按需拉起。
+    assert daemon['RunAtLoad'] is True and daemon['KeepAlive'] == {'SuccessfulExit': False}
+    assert daemon['MachServices'] == {'com.keybridge.daemon.xpc': True} and daemon['UserName'] == 'root'
+    print('PASS: 守护进程开机即启动并在异常退出后拉起')
 
 
 def check_plans(temp):

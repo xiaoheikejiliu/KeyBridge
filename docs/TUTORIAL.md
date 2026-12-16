@@ -188,7 +188,7 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    sudo launchctl print "gui/${USER_UID}/com.keybridge.agent" || \
      sudo launchctl bootstrap "gui/${USER_UID}" /Library/LaunchAgents/com.keybridge.agent.plist
    ```
-   > 注：`com.keybridge.daemon` 按 Mach XPC 请求按需拉起，未收到 XPC 请求时不一定会一直显示为 running。
+   > 注：`com.keybridge.daemon` 设置了 `RunAtLoad`，开机即由 launchd 拉起并常驻（异常退出会自动重启），以便系统更新重置登录规则后，在登录窗口阶段、首次登录前完成 AuthDB 自愈；它同时仍响应 Mach XPC 请求。升级安装后旧进程不会自动替换，需重启或执行 `sudo launchctl kickstart -k system/com.keybridge.daemon`。
 
 ---
 
