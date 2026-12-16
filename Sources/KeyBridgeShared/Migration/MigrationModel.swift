@@ -131,6 +131,8 @@ struct UserRecordSnapshot: Equatable, CustomStringConvertible, CustomDebugString
 
 enum Block: String, Error, Codable {
     case binding, invalidRecord, ambiguous, notMobile, otherAccount, shadowHash, authority
+    case shadowUnavailable, shadowReadFailed, shadowInvalidReply, shadowMalformed
+    case shadowTextRecord, shadowTextFallback
     case secureToken, fileVault, guiSession, home, primaryGroup, admin, drift
 }
 

@@ -14,12 +14,17 @@ struct Checkpoint: Codable, Equatable {
 }
 
 protocol MigrationTransaction: AnyObject {
+    var detach: DetachStatus? { get }
     func begin(_ plan: Plan) throws
     func load() throws -> (Plan, Checkpoint)
     func save(_ point: Checkpoint) throws
     func sample(_ user: String) throws -> UserRecordSnapshot
     func change(_ step: Change, from: UserRecordSnapshot, to: UserRecordSnapshot, undo: Bool) throws
     func unbind() throws
+}
+
+extension MigrationTransaction {
+    var detach: DetachStatus? { nil }
 }
 
 struct MigrationExecutor {

@@ -19,6 +19,7 @@ private struct Journal: Codable {
 }
 
 final class LocalTransaction: MigrationTransaction {
+    private(set) var detach: DetachStatus?
     private let id: UUID
     private let auth: WriteAuthorization
     private let lock: SecureDirectory
@@ -87,6 +88,9 @@ final class LocalTransaction: MigrationTransaction {
                   abs(pending - entry.point.confirmed) == 1 else { throw MigrationFailure.conflict }
         }
         try auth.check(restored)
+        if entry.point.phase == .unbindIntent || entry.point.phase == .machineVerified {
+            detach = DetachStatus(stage: .verificationOnly)
+        }
         directory = dir
         journal = entry
         plan = restored
@@ -121,9 +125,15 @@ final class LocalTransaction: MigrationTransaction {
 
     func unbind() throws {
         guard let plan, journal?.point.phase == .unbindIntent else { throw MigrationFailure.conflict }
+        detach = DetachStatus(stage: .beforeSnapshot)
         try auth.check(plan)
         guard try sample(plan.before.id.user) == plan.converted else { throw Block.drift }
-        try perform(.unbind)
+        // The account name comes from the approved, revalidated AD snapshot.
+        let command = MigrationCommand.unbind(networkUser: plan.before.id.user)
+        detach = DetachStatus(stage: .launchRequested)
+        let result = try runner.run(command, authorization: auth)
+        detach = DetachStatus(result.status)
+        guard result.success else { throw MigrationFailure.command }
     }
 }
 

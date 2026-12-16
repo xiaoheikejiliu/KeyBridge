@@ -5,7 +5,8 @@ enum MigrationCommand: Equatable {
     case binding, user(String), shadow(String), staff, admin, token(String)
     case uid(String), gid(String), membership(UInt32), gui(UInt32)
     case volume, volumeList, apfs
-    case setAdmin(String, add: Bool), primary(String, from: UInt32), remove(String, Attribute), unbind
+    case setAdmin(String, add: Bool), primary(String, from: UInt32), remove(String, Attribute)
+    case unbind(networkUser: String)
 
     var writes: Bool {
         switch self {
@@ -17,7 +18,8 @@ enum MigrationCommand: Equatable {
 
     var valid: Bool {
         switch self {
-        case .user(let user), .shadow(let user), .token(let user), .uid(let user), .gid(let user), .setAdmin(let user, _):
+        case .user(let user), .shadow(let user), .token(let user), .uid(let user), .gid(let user),
+             .setAdmin(let user, _), .unbind(let user):
             return Identity.valid(user)
         case .primary(let user, let gid): return Identity.valid(user) && gid > 500
         case .remove(let user, let key): return Identity.valid(user) && key != .authority && key != .group
@@ -46,7 +48,7 @@ enum MigrationCommand: Equatable {
         case .primary(let u, let gid):
             return ["/usr/bin/dscl", "/Local/Default", "-change", "/Users/" + u, "PrimaryGroupID", String(gid), "20"]
         case .remove(let u, let key): return ["/usr/bin/dscl", "/Local/Default", "-delete", "/Users/" + u, key.rawValue]
-        case .unbind: return ["/usr/sbin/dsconfigad", "-force", "-remove"]
+        case .unbind(let user): return ["/usr/sbin/dsconfigad", "-force", "-remove", "-username", user]
         }
     }
 }

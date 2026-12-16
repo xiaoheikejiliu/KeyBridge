@@ -268,8 +268,10 @@ final class MigrationExecutionTests: XCTestCase {
         XCTAssertFalse(approval.matches(host: "mac", build: "fixture", now: .distantFuture))
         XCTAssertFalse(MigrationCommand.remove(Fixture.user, .authority).valid)
         XCTAssertFalse(MigrationCommand.token("-invalid").valid)
-        XCTAssertEqual(MigrationCommand.unbind.argv, ["/usr/sbin/dsconfigad", "-force", "-remove"])
-        for command in [MigrationCommand.unbind, .primary(Fixture.user, from: 600), .remove(Fixture.user, .node),
+        let detach = MigrationCommand.unbind(networkUser: Fixture.user)
+        XCTAssertEqual(detach.argv, ["/usr/sbin/dsconfigad", "-force", "-remove", "-username", Fixture.user])
+        XCTAssertFalse(MigrationCommand.unbind(networkUser: "-option").valid)
+        for command in [detach, .primary(Fixture.user, from: 600), .remove(Fixture.user, .node),
                         .setAdmin(Fixture.user, add: true), .setAdmin(Fixture.user, add: false)] {
             XCTAssertTrue(command.writes)
             XCTAssertTrue(command.argv[0].hasPrefix("/usr/"))
@@ -280,4 +282,7 @@ final class MigrationExecutionTests: XCTestCase {
             XCTAssertTrue(runner.commands.isEmpty)
         }
     }
+
+    func testDetachDiagnosticsAndApprovedName() throws { try DetachCases.contract() }
+    func testResumeDoesNotRepeatUnbind() throws { try DetachCases.resumeBoundary() }
 }
