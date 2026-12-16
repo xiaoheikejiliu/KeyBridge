@@ -84,9 +84,13 @@ int kb_ldap_open(const char *uri, int timeout_ms, KBLDAPSession **out) {
     }
     LDAP *ld = session->ld;
     int version = LDAP_VERSION3, require = LDAP_OPT_X_TLS_DEMAND, client = 0;
+    // LDAPS 已提供加密与完整性。AD 拒绝在 TLS 连接上再叠加 GSSAPI 签名/加密层
+    // （绑定返回 unwillingToPerform），因此 SASL 不协商安全层。
+    ber_len_t no_sasl_layer = 0;
     if (ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, &version) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_REFERRALS, LDAP_OPT_OFF) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_X_SASL_NOCANON, LDAP_OPT_ON) != LDAP_OPT_SUCCESS ||
+        ldap_set_option(ld, LDAP_OPT_X_SASL_SSF_MAX, &no_sasl_layer) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_X_TLS_REQUIRE_CERT, &require) != LDAP_OPT_SUCCESS ||
         ldap_set_option(ld, LDAP_OPT_X_TLS_NEWCTX, &client) != LDAP_OPT_SUCCESS) {
         kb_ldap_close(session);
@@ -114,6 +118,12 @@ static int use_ticket(LDAP *ld, unsigned flags, void *defaults, void *interactio
         }
     }
     return LDAP_SUCCESS;
+}
+
+long kb_ldap_sasl_max_ssf(KBLDAPSession *session) {
+    ber_len_t value = 0;
+    if (!session || ldap_get_option(session->ld, LDAP_OPT_X_SASL_SSF_MAX, &value) != LDAP_OPT_SUCCESS) return -1;
+    return (long)value;
 }
 
 bool kb_ldap_is_timeout(int code) {

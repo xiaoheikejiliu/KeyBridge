@@ -17,6 +17,16 @@ final class LDAPShimTests: XCTestCase {
         kb_ldap_close(nil)
     }
 
+    func testGSSAPIOverLDAPSNegotiatesNoSASLSecurityLayer() throws {
+        // AD 拒绝在 TLS 上叠加 GSSAPI 签名/加密（实验室 Samba 报 "Sign or Seal are not allowed if TLS is used"）。
+        var handle: OpaquePointer?
+        XCTAssertEqual(kb_ldap_open("ldaps://127.0.0.1:1", 500, &handle), 0)
+        let session = try XCTUnwrap(handle)
+        defer { kb_ldap_close(session) }
+        XCTAssertEqual(kb_ldap_sasl_max_ssf(session), 0)
+        XCTAssertEqual(kb_ldap_sasl_max_ssf(nil), -1)
+    }
+
     func testRootFallbackOnlyForMissingOrUnreadableContext() {
         // LDAP 结果码：noSuchAttribute / noSuchObject / insufficientAccessRights。
         for code: Int32 in [16, 32, 50] { XCTAssertTrue(kb_ldap_root_unavailable(code)) }

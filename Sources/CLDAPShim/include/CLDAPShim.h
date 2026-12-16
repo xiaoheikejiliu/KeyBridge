@@ -12,6 +12,8 @@ const char *kb_ldap_error_string(int code); // 静态说明，不含服务器诊
 // 只接受单个 ldaps://host[:port]；延迟至 GSSAPI bind 时连接。
 int kb_ldap_open(const char *uri, int timeout_ms, KBLDAPSession **out);
 void kb_ldap_close(KBLDAPSession *session);
+// GSSAPI 可协商的 SASL 安全层上限；LDAPS 下恒为 0（不叠加签名/加密）。读取失败返回 -1，供回归测试核对。
+long kb_ldap_sasl_max_ssf(KBLDAPSession *session);
 // 每一步均传入同一截止时间的剩余毫秒数。耗尽时不再访问网络。
 bool kb_ldap_is_timeout(int code);
 int kb_ldap_bind_gssapi(KBLDAPSession *session, int remaining_ms);
