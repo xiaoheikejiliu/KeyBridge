@@ -75,6 +75,9 @@ fi
 
 run() {
     if ((dry_run)); then
+        # macOS 自带 bash 3.2 在 UTF-8 区域下用 %q 会把多字节字符拆成非法字节；
+        # 在 C 区域下统一输出 $'\NNN' 转义，路径含中文时仍是合法、可 eval 的 ASCII。
+        local LC_ALL=C
         printf '  %q' "$1"; shift
         printf ' %q' "$@"; printf '\n'
     else

@@ -76,6 +76,14 @@ def check_plans(temp):
     run(build, '--dry-run', '--unsigned', *identities, ok=False)
     run(build, '--dry-run', '--sign-app', ok=False)
     assert not output.exists()
+    # 仓库或输出目录含中文、全角字符时，命令预览仍须是合法 UTF-8，且 eval 后还原原路径。
+    wide = temp / '输出｜目录 含空格'
+    utf8 = dict(os.environ, LC_ALL='en_US.UTF-8')
+    preview = run(build, '--dry-run', '--unsigned', '--output', wide, env=utf8)
+    line = next(line for line in preview.splitlines() if line.lstrip().startswith('/usr/bin/perl '))
+    words = run('/bin/bash', '-c', 'eval "set -- $1"; printf "%s\\0" "$@"', 'fixture', line, env=utf8).split('\0')
+    assert str(wide) in words
+    assert not wide.exists()
     recovery = PACK / 'emergency-recovery.sh'
     preview = run(recovery)
     assert preview == run(recovery, '--dry-run')
