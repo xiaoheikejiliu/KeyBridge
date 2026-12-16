@@ -6,7 +6,7 @@ import XCTest
 private enum FixtureError: Error { case failed }
 
 private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
-    enum Fault { case read, denied, write, failedAfterCommit, signatureChanged, concurrentChange, ignored, lostMetadata }
+    enum Fault { case read, denied, write, failedAfterCommit, signatureChanged, concurrentChange, ignored, lostMetadata, stampsModified }
     private let gate: AuthDBRepairGate?
     private let failure: SystemPluginSignatureVerifier.Failure?
     var verifier: any PluginSignatureVerifier { self }
@@ -59,6 +59,12 @@ private final class FakeConsole: AuthDBRunning, PluginSignatureVerifier {
             case .lostMetadata:
                 let changed = String(decoding: rule.xml, as: UTF8.self).replacingOccurrences(of: "future", with: "lost")
                 self.xml.withLock { $0 = Data(changed.utf8) }
+            case .stampsModified:
+                // 真实 `security authorizationdb write` 会把 modified 改为写入时刻。
+                var fields = try XCTUnwrap(PropertyListSerialization.propertyList(from: rule.xml, format: nil) as? [String: Any])
+                fields["modified"] = 819_147_055.441_252_95
+                let stamped = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
+                self.xml.withLock { $0 = stamped }
             default: self.xml.withLock { $0 = rule.xml }
             }
         }
@@ -214,6 +220,19 @@ final class AuthDBWatchdogTests: XCTestCase {
             XCTAssertEqual(runner.writes.withLock { $0 }, 1)
             XCTAssertNotNil(event.snapshotPath)
         }
+    }
+
+    func testSystemModifiedStampOnWriteCountsAsHealedAndStaysHealthy() async throws {
+        let directory = try temporaryRoot(self).appendingPathComponent("backups")
+        let runner = FakeConsole(fault: .stampsModified)
+        let watchdog = AuthDBWatchdog(runner: runner, directory: directory)
+        let event = await watchdog.checkNow()
+        XCTAssertEqual(event.status, .healed)
+        XCTAssertEqual(runner.steps.withLock { $0 }, ["read", "verify", "verify", "read", "write", "read"])
+        let next = await watchdog.checkNow()
+        XCTAssertEqual(next.status, .healthy)
+        XCTAssertEqual(runner.writes.withLock { $0 }, 1)
+        XCTAssertEqual(try AuthDBRuleParser.parse(runner.read()).mechanisms, F.healthy)
     }
 
     func testWriteFailureAndFullReadbackMismatchKeepExactSnapshot() async throws {

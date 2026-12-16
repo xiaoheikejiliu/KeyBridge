@@ -100,7 +100,7 @@ public actor AuthDBWatchdog {
             do { try runner.write(target, replacing: current) }
             catch AuthDBCommandRunner.Failure.uncertainWrite { KeyBridgeLog.record(.failed, category: .authDB) }
             // 不重试写入；即使此时取消也回读整个规则，以最终状态为准。
-            guard try AuthDBRuleParser.parse(runner.read()) == target else { return finish(.writeFailed) }
+            guard try AuthDBRuleParser.parse(runner.read()).matchesWritten(target) else { return finish(.writeFailed) }
             return finish(.healed)
         } catch AuthDBCommandRunner.Failure.signatureBlocked {
             return finish(.signatureBlocked)

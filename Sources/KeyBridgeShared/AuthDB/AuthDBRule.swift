@@ -31,6 +31,20 @@ public struct AuthDBRule: Sendable, Equatable {
         xml = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
     }
 
+    /// `security authorizationdb write` 会把 `modified` 改成写入时刻。写后回读只豁免这一个系统时间戳，
+    /// 机制链与其余字段（含未知键）仍须与写入目标逐字节一致。
+    private static let systemStampedKeys = ["modified"]
+
+    func matchesWritten(_ target: AuthDBRule) -> Bool {
+        func unstamped(_ rule: AuthDBRule) -> Data? {
+            guard var fields = try? AuthDBRuleParser.dictionary(rule.xml) else { return nil }
+            for key in Self.systemStampedKeys { fields[key] = nil }
+            return try? PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
+        }
+        guard mechanisms == target.mechanisms, let mine = unstamped(self) else { return false }
+        return mine == unstamped(target)
+    }
+
     func replacingMechanisms(_ chain: [String]) throws -> AuthDBRule {
         var fields = try AuthDBRuleParser.dictionary(xml)
         fields["mechanisms"] = chain
