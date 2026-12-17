@@ -128,6 +128,59 @@ private final class VaultFixture: FileVaultReading, CredentialedFileVaultRefresh
     }
 }
 
+/// 模拟离线内网：XPC 双向验签要等 trustd 的联网吊销检查超时，首个回复要晚几秒才到。
+private final class SlowHandshakeServer: NSObject, NSXPCListenerDelegate, KeyBridgeDaemonXPC {
+    let inner = AnonymousServer()
+    let listener = NSXPCListener.anonymous()
+    let delay: TimeInterval
+
+    init(delay: TimeInterval) {
+        self.delay = delay
+        super.init()
+        listener.delegate = self
+        listener.activate()
+    }
+
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        connection.exportedInterface = NSXPCInterface(with: KeyBridgeDaemonXPC.self)
+        connection.exportedObject = self
+        connection.activate()
+        return true
+    }
+
+    func client(timeout: TimeInterval, handshakeTimeout: TimeInterval) -> DaemonClient {
+        let endpoint = listener.endpoint
+        return DaemonClient(timeout: timeout, handshakeTimeout: handshakeTimeout) { NSXPCConnection(listenerEndpoint: endpoint) }
+    }
+
+    func ping(withReply reply: @escaping (Data) -> Void) {
+        Thread.sleep(forTimeInterval: delay)
+        inner.endpoint.ping(withReply: reply)
+    }
+    func health(withReply reply: @escaping (Data) -> Void) {
+        Thread.sleep(forTimeInterval: delay)
+        inner.endpoint.health(withReply: reply)
+    }
+    func reportAgentHealth(_ payload: Data, withReply reply: @escaping (Data?) -> Void) {
+        inner.endpoint.reportAgentHealth(payload, withReply: reply)
+    }
+    func syncLocalPassword(username: String, oldPassword: Data, newPassword: Data, transaction: UUID?,
+                           withReply reply: @escaping (Data?) -> Void) {
+        inner.endpoint.syncLocalPassword(username: username, oldPassword: oldPassword, newPassword: newPassword,
+                                         transaction: transaction, withReply: reply)
+    }
+    func syncFileVault(username: String, oldPassword: Data, newPassword: Data, transaction: UUID,
+                       withReply reply: @escaping (Data?) -> Void) {
+        inner.endpoint.syncFileVault(username: username, oldPassword: oldPassword, newPassword: newPassword,
+                                     transaction: transaction, withReply: reply)
+    }
+
+    func invalidate() {
+        listener.invalidate()
+        inner.listener.invalidate()
+    }
+}
+
 final class DaemonRoundTripTests: XCTestCase {
     func testControlledRefreshKeepsIndependentCredentialsAndWipesBeforeReply() async throws {
         for repair in [true, false] {
@@ -315,5 +368,27 @@ final class DaemonRoundTripTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         assertWiped(buffers)
+    }
+
+    func testSlowHandshakeGetsOwnBudgetWhilePasswordStepStaysStrict() async throws {
+        let server = SlowHandshakeServer(delay: 0.6)
+        defer { server.invalidate() }
+        // 握手（ping/health，不含口令）超过改密预算但在握手预算内：应成功。
+        let client = server.client(timeout: 0.3, handshakeTimeout: 3)
+        let health = try await client.health()
+        XCTAssertEqual(health, server.inner.status)
+        try await change(client, username: "alice")
+        assertWiped(server.inner.accounts.captured.withLock { $0 })
+
+        // 握手预算耗尽：超时，且口令从未发出。
+        let impatient = server.client(timeout: 0.3, handshakeTimeout: 0.3)
+        do { try await change(impatient, username: "alice"); XCTFail() }
+        catch { XCTAssertEqual(error as? KeyBridgeXPCError, .timedOut) }
+
+        // 口令步骤仍只给 timeout，不吃握手剩下的预算。
+        server.inner.accounts.captured.withLock { $0 = [] }
+        do { try await change(client, username: "slow"); XCTFail() }
+        catch { XCTAssertEqual(error as? KeyBridgeXPCError, .timedOut) }
+        server.inner.accounts.release.signal()
     }
 }

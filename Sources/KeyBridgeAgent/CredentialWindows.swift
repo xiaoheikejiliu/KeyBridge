@@ -83,7 +83,8 @@ private struct CredentialForm: View {
     @ObservedObject var model: AgentViewModel
     @ObservedObject var fields: CredentialFields
     let close: () -> Void
-    @State private var username = ""
+    // 本机账号由 JIT 按 AD 短名建立，默认就是当前用户；仍可改。
+    @State private var username = NSUserName()
     @State private var submitted = false
 
     var body: some View {
