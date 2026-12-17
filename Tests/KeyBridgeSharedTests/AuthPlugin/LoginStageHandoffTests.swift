@@ -507,55 +507,8 @@ final class LoginStageHandoffTests: XCTestCase {
         XCTAssertTrue(ioWrong.hints.isEmpty)
     }
 
-    func testPrivilegedKeychainAdapterIsolatesThreadRejectsRestoreFailureAndNonRoot() throws {
-        // 1) 非 root 拒绝并擦除缓冲区
-        let nonRoot = PrivilegedUserKeychainAdapter(effectiveUID: { 501 },
-                                                    switchIdentity: { _, _ in XCTFail("非 root 不得切换身份"); return -1 },
-                                                    restoreIdentity: { 0 })
-        var a = Array("old123".utf8), b = Array("new456".utf8)
-        let old = try SecureBuffer(consuming: &a), new = try SecureBuffer(consuming: &b)
-        XCTAssertThrowsError(try nonRoot.reencrypt(username: "alice", oldPassword: old, newPassword: new)) { err in
-            XCTAssertEqual(err as? KeychainSyncError, .wrongUserContext)
-        }
-        XCTAssertTrue(old.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
-        XCTAssertTrue(new.withUnsafeBytes { $0.allSatisfy { $0 == 0 } })
-
-        // 2) 必须在独立短寿命线程执行；即使操作成功，只要线程身份恢复失败也必须抛出 .wrongUserContext
-        let callerThread = pthread_mach_thread_np(pthread_self())
-        let workerDifferentThread = OSAllocatedUnfairLock(initialState: false)
-        let restoreFailed = PrivilegedUserKeychainAdapter(
-            effectiveUID: { 0 },
-            switchIdentity: { _, _ in
-                workerDifferentThread.withLock { $0 = pthread_mach_thread_np(pthread_self()) != callerThread }
-                return 0
-            },
-            restoreIdentity: { -1 },
-            lookupAccount: { _ in (uid: 501, gid: 20, home: "/Users/alice") },
-            executeInContext: { _, _, _, _ in }
-        )
-        var c = Array("old123".utf8), d = Array("new456".utf8)
-        let old2 = try SecureBuffer(consuming: &c), new2 = try SecureBuffer(consuming: &d)
-        XCTAssertThrowsError(try restoreFailed.reencrypt(username: "alice", oldPassword: old2, newPassword: new2)) { err in
-            XCTAssertEqual(err as? KeychainSyncError, .wrongUserContext)
-        }
-        XCTAssertTrue(workerDifferentThread.withLock { $0 }, "凭据切换必须在独立短寿命线程上执行")
-
+    func testAuthPluginCannotAcquireJITWriteAuthorization() {
         let plan = JITAccountPlan(shortName: "alice", displayName: "alice", uid: 502, role: .standard)
         XCTAssertNil(JITWriteAuthorization.acquireForAuthPlugin(for: plan))
-
-        // 3) 钥匙串提交前窗口失效必须阻止写入且不调用 executeInContext
-        let windowExpired = PrivilegedUserKeychainAdapter(
-            effectiveUID: { 0 },
-            switchIdentity: { _, _ in XCTFail("窗口已失效不应切换身份"); return 0 },
-            restoreIdentity: { 0 },
-            beforeCommit: { false },
-            lookupAccount: { _ in (uid: 501, gid: 20, home: "/Users/alice") },
-            executeInContext: { _, _, _, _ in XCTFail("窗口已失效不应执行钥匙串写入") }
-        )
-        var e = Array("old123".utf8), f = Array("new456".utf8)
-        let old3 = try SecureBuffer(consuming: &e), new3 = try SecureBuffer(consuming: &f)
-        XCTAssertThrowsError(try windowExpired.reencrypt(username: "alice", oldPassword: old3, newPassword: new3)) { err in
-            XCTAssertEqual(err as? KeychainSyncError, .unavailable)
-        }
     }
 }

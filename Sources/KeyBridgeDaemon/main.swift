@@ -62,6 +62,8 @@ do {
         print("daemon: \(try XPCCodeSigningRequirement.daemon)")
         exit(EXIT_SUCCESS)
     }
+    // 登录窗口改钥匙串口令的一次性工作进程：由授权插件启动，口令走 stdin，做完即退出。
+    if CommandLine.arguments.dropFirst() == [KeychainWorker.flag] { exit(KeychainWorker.main()) }
     guard geteuid() == 0 else { fail("KeyBridgeDaemon 必须以 root 身份运行") }
     guard CommandLine.arguments.count == 1 else { fail("用法: KeyBridgeDaemon [--self-test]") }
     let aggregator = MDMHealthAggregator(clientVersion: version)
