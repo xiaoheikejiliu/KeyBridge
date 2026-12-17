@@ -34,6 +34,8 @@ struct SyncAccount {
     let gid: gid_t
     let home: String
     let guid: UUID?
+    /// 全名（RealName）。`sysadminctl -secureTokenStatus` 按全名报告用户；多值、空值或含换行时为 nil。
+    var fullName: String? = nil
 
     static func lookup(_ username: String) throws -> SyncAccount? {
         try lookup(username, requireCallerMatch: true)
@@ -45,7 +47,7 @@ struct SyncAccount {
         let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
                     kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
                     kODAttributeTypePrimaryGroupID, kODAttributeTypeUserShell,
-                    kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID] as CFArray
+                    kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID, kODAttributeTypeFullName] as CFArray
         guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
               let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
               ODNodeGetName(node)?.takeUnretainedValue() as String? == path else {
@@ -70,8 +72,13 @@ struct SyncAccount {
                                                    attributes: details, callerUID: caller,
                                                    authorityHiddenFromCaller: !requireCallerMatch && geteuid() != 0)
         let ids = details[kODAttributeTypeGUID] as? [String]
+        let names = details[kODAttributeTypeFullName] as? [String]
+        let fullName = names?.count == 1 ? names?.first.flatMap { name in
+            name.isEmpty || name.contains(where: \.isNewline) ? nil : name
+        } : nil
         return SyncAccount(record: record, uid: uid, gid: gid, home: home,
-                           guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil)
+                           guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil,
+                           fullName: fullName)
     }
 }
 
