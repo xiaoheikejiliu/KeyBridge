@@ -64,6 +64,8 @@ KeyBridge 严格遵循最小权限原则，划分为用户态、特权守护态�
 ```
 
 - **交互式架构图与数据流程图（Archify 规范）**：本地浏览器直接打开 [`docs/keybridge-prd.html`](./docs/keybridge-prd.html)（支持 Dark / Light / Blueprint 主题切换、Semantic Passport 节点详情、Upstream/Downstream 可达性追踪及 3 场景图文联动步进演练）。
+- **使用教程（部署与日常使用）**：查阅 [`docs/使用教程.md`](./docs/使用教程.md)。
+- **开发与虚拟机测试教程**：查阅 [`docs/TUTORIAL.md`](./docs/TUTORIAL.md)。
 - **完整产品需求文档（Markdown）**：查阅 [`docs/PRD.md`](./docs/PRD.md)。
 
 ---
