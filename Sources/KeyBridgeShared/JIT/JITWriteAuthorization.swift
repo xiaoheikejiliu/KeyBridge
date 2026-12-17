@@ -34,6 +34,12 @@ public final class JITWriteAuthorization: Sendable {
         #endif
     }
 
+    /// 特权机制的宿主：authorizationhost 本身，或它按架构拉起的 XPC 子进程 authorizationhosthelper.<arch>
+    /// （macOS 27 Apple 芯片实测插件就加载在 helper 里）。非特权的 SecurityAgent 及其 helper 不在其列。
+    static let authPluginHostRequirement = "anchor apple and (identifier \"com.apple.authorizationhost\""
+        + " or identifier \"com.apple.authorizationhosthelper.arm64\""
+        + " or identifier \"com.apple.authorizationhosthelper.x86_64\")"
+
     /// 供运行在 Apple 签名 authorizationhost（root）中的已验签 KeyBridgeAuth.bundle 申请一次性建号令牌。
     public static func acquireForAuthPlugin(for plan: JITAccountPlan) -> JITWriteAuthorization? {
         #if DEBUG
@@ -42,7 +48,7 @@ public final class JITWriteAuthorization: Sendable {
         var code: SecCode?
         var requirement: SecRequirement?
         let flags = SecCSFlags()
-        let hostRule = "anchor apple and identifier \"com.apple.authorizationhost\""
+        let hostRule = authPluginHostRequirement
         guard geteuid() == 0,
               SecCodeCopySelf(flags, &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(hostRule as CFString, flags, &requirement) == errSecSuccess, let requirement,
