@@ -54,25 +54,34 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
             if let container { return container }
             // 新版 SecurityAgent 对话框的内容区只有约 260pt 宽，且不会替插件缩放视图：按窄宽度排版并随容器伸缩。
             let width = Self.contentWidth
-            let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: allowArchive ? 126 : 96))
+            let titleY: CGFloat = allowArchive ? 70 : 40
+            // 顶部一行放品牌 logo 和名称，让用户知道是 KeyBridge 在要旧密码；说明文字仍占满整行宽度
+            // （放在文字左侧会挤窄文字，对话框里实测右侧被截断）。资源缺失时不留这一行。
+            let logo = Bundle(for: OldPasswordPluginView.self).image(forResource: "KeyBridgeLogo")
+            let header: CGFloat = logo == nil ? 0 : 28
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: (allowArchive ? 126 : 96) + header))
+            if let logo {
+                let side: CGFloat = 24
+                let mark = NSImageView(frame: NSRect(x: 0, y: titleY + 56, width: side, height: side))
+                mark.image = logo
+                mark.imageScaling = .scaleProportionallyUpOrDown
+                mark.setAccessibilityElement(false)
+                let name = NSTextField(labelWithString: "KeyBridge")
+                name.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+                if host == .loginWindow {
+                    name.attributedStringValue = Self.loginWindowText("KeyBridge", font: name.font)
+                }
+                name.frame = NSRect(x: side + 6, y: titleY + 59, width: width - side - 6, height: 18)
+                name.autoresizingMask = [.width]
+                root.addSubview(mark)
+                root.addSubview(name)
+            }
             let title = NSTextField(wrappingLabelWithString: Self.message)
             title.maximumNumberOfLines = 3
             if host == .loginWindow {
                 title.attributedStringValue = Self.loginWindowText(Self.message, font: title.font)
             }
-            // 说明文字左侧放品牌 logo，让用户知道是 KeyBridge 在要旧密码；资源缺失时文字占满整行。
-            let titleY: CGFloat = allowArchive ? 70 : 40
-            var textX: CGFloat = 0
-            if let logo = Bundle(for: OldPasswordPluginView.self).image(forResource: "KeyBridgeLogo") {
-                let side: CGFloat = 32
-                let mark = NSImageView(frame: NSRect(x: 0, y: titleY + (52 - side) / 2, width: side, height: side))
-                mark.image = logo
-                mark.imageScaling = .scaleProportionallyUpOrDown
-                mark.setAccessibilityElement(false)
-                root.addSubview(mark)
-                textX = side + 8
-            }
-            title.frame = NSRect(x: textX, y: titleY, width: width - textX, height: 52)
+            title.frame = NSRect(x: 0, y: titleY, width: width, height: 52)
             title.autoresizingMask = [.width]
 
             let field = NSSecureTextField(frame: NSRect(x: 0, y: allowArchive ? 36 : 6, width: width, height: 24))
