@@ -9,7 +9,27 @@ public enum LoginEngineHintKey {
     public static let oldCredential = "com.keybridge.auth.old-credential"
     public static let environmentUsername = "username"
     public static let environmentPassword = "password"
+    /// SecurityAgent 写入的授权权限名。它据此决定插件界面由谁承载：system.login.console 交给登录窗口，其余是认证对话框。
+    public static let authorizeRight = "authorize-right"
+    /// 登录窗口用它决定插件界面上方显示哪个用户（智能卡登录走的也是这条路）；不写就显示上一个登录的人。
+    public static let suggestedUser = "suggested-user"
     public static let maxIntentBytes = 1024
+}
+
+/// 旧密码输入界面的承载方，决定界面配色。
+public enum LoginPromptHost: Equatable, Sendable {
+    /// 真实登录窗口：插件界面直接画在桌面图片上，文字要用浅色。
+    case loginWindow
+    /// 普通认证对话框（含实验室的 security authorize 测试入口）。
+    case dialog
+
+    static let loginWindowRight = "system.login.console"
+
+    /// 与 SecurityAgentHelper 的判断一致：只看 authorize-right 是否为 system.login.console。
+    public init(authorizeRight: Data?) {
+        let name = authorizeRight.map { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
+        self = name == Self.loginWindowRight ? .loginWindow : .dialog
+    }
 }
 
 /// 抽象 Apple AuthorizationCallbacks 的最小 I/O 边界，便于脱离 SecurityAgent/authorizationhost 做完整隔离测试。
@@ -64,7 +84,8 @@ public enum LoginOldPasswordChoice: Sendable {
 }
 
 public protocol LoginOldPasswordPrompting: Sendable {
-    func prompt(username: String, allowArchive: Bool, deadline: DispatchTime) async -> LoginOldPasswordChoice
+    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost,
+                deadline: DispatchTime) async -> LoginOldPasswordChoice
 }
 
 /// 仅记录最小操作提示（不包含口令，也不包含组成员或授权声明——特权 apply 必须独立向 AD 复验身份与组成员）。
@@ -324,7 +345,7 @@ public struct LoginStageController: Sendable {
                 var commitBudget = budget
                 if networkEvaluation.needsOldPassword {
                     // 等用户输入旧密码不能算进几秒的网络预算，否则提示框刚弹出就被超时关掉。
-                    evaluation = await evaluateDrift(username: username, prompt: prompt)
+                    evaluation = await evaluateDrift(username: username, prompt: prompt, io: io)
                     commitBudget = LoginBudget(Self.handoffWindow)
                 }
                 defer { evaluation.handoff?.wipe() }
@@ -546,10 +567,17 @@ public struct LoginStageController: Sendable {
         }
     }
 
-    private func evaluateDrift(username: String, prompt: any LoginOldPasswordPrompting) async -> LoginEvaluation {
+    private func evaluateDrift(username: String, prompt: any LoginOldPasswordPrompting,
+                               io: any LoginEngineIO) async -> LoginEvaluation {
         let canArchive = resetPolicy == .allowArchiveAndRebuild
+        let host = LoginPromptHost(authorizeRight: io.readHintData(key: LoginEngineHintKey.authorizeRight))
+        // 不告诉登录窗口是谁，它会在提示框上方显示上一个登录的用户（实验室实测）。提示框结束就清掉，
+        // 否则同一次求值里重试登录时，登录窗口的用户列表只剩这一个人。
+        try? io.writeHintData(key: LoginEngineHintKey.suggestedUser, data: Data(username.utf8) + [0])
         let promptDeadline = DispatchTime.now() + oldPasswordPromptTimeout
-        let choice = await prompt.prompt(username: username, allowArchive: canArchive, deadline: promptDeadline)
+        let choice = await prompt.prompt(username: username, allowArchive: canArchive, host: host,
+                                         deadline: promptDeadline)
+        _ = io.clearHint(key: LoginEngineHintKey.suggestedUser)
         guard DispatchTime.now() < promptDeadline, !Task.isCancelled else {
             if case let .confirmed(oldBuffer) = choice { oldBuffer.wipe() }
             return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,

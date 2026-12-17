@@ -12,6 +12,7 @@ let oldPasswordPromptLog = Logger(subsystem: "com.keybridge.client", category: "
 /// 不记录用户名或口令，不调用 super.buttonPressed（由外层单次 SetResult 状态机统一裁决）。
 final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendable {
     private let allowArchive: Bool
+    private let host: LoginPromptHost
     private let completion: @Sendable (LoginOldPasswordChoice) -> Void
     private let resolved = OSAllocatedUnfairLock(initialState: false)
     private var container: NSView?
@@ -21,13 +22,28 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     /// 系统的 initWithCallbacks:andEngineRef: 可能返回 nil（导入为 init!）。非可失败初始化器会在这里
     /// 隐式解包触发 SIGTRAP，直接打崩 SecurityAgentHelper；改为可失败，由调用方按 .failed 降级放行。
     init?(callbacks: UnsafePointer<AuthorizationCallbacks>, engineRef: AuthorizationEngineRef,
-          allowArchive: Bool, completion: @escaping @Sendable (LoginOldPasswordChoice) -> Void) {
+          allowArchive: Bool, host: LoginPromptHost,
+          completion: @escaping @Sendable (LoginOldPasswordChoice) -> Void) {
         self.allowArchive = allowArchive
+        self.host = host
         self.completion = completion
         super.init(callbacks: callbacks, andEngineRef: engineRef)
     }
 
     static let contentWidth: CGFloat = 256
+    static let message = "域密码已更新。请输入旧的 Mac 登录密码，用于同步钥匙串和磁盘解锁："
+    static let archiveTitle = "忘了旧密码：归档旧钥匙串并新建"
+
+    /// 登录窗口把插件界面直接画在桌面图片上，默认的深色文字看不清（实验室录屏）；改用与登录窗口一致的白字加阴影。
+    private static func loginWindowText(_ text: String, font: NSFont?) -> NSAttributedString {
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 2
+        var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .shadow: shadow]
+        if let font { attributes[.font] = font }
+        return NSAttributedString(string: text, attributes: attributes)
+    }
 
     deinit {
         finish(.failed, path: "released")
@@ -39,8 +55,11 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
             // 新版 SecurityAgent 对话框的内容区只有约 260pt 宽，且不会替插件缩放视图：按窄宽度排版并随容器伸缩。
             let width = Self.contentWidth
             let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: allowArchive ? 126 : 96))
-            let title = NSTextField(wrappingLabelWithString: "域密码已更新。请输入旧的 Mac 登录密码，用于同步钥匙串和磁盘解锁：")
+            let title = NSTextField(wrappingLabelWithString: Self.message)
             title.maximumNumberOfLines = 3
+            if host == .loginWindow {
+                title.attributedStringValue = Self.loginWindowText(Self.message, font: title.font)
+            }
             title.frame = NSRect(x: 0, y: allowArchive ? 70 : 40, width: width, height: 52)
             title.autoresizingMask = [.width]
 
@@ -52,8 +71,11 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
             self.secretField = field
 
             if allowArchive {
-                let check = NSButton(checkboxWithTitle: "忘了旧密码：归档旧钥匙串并新建",
+                let check = NSButton(checkboxWithTitle: Self.archiveTitle,
                                      target: self, action: #selector(toggleArchive))
+                if host == .loginWindow {
+                    check.attributedTitle = Self.loginWindowText(Self.archiveTitle, font: check.font)
+                }
                 check.frame = NSRect(x: 0, y: 4, width: width, height: 22)
                 check.autoresizingMask = [.width]
                 root.addSubview(check)
@@ -168,7 +190,8 @@ final class SecurityAgentOldPasswordPrompter: LoginOldPasswordPrompting, @unchec
         self.isEngineLive = isEngineLive
     }
 
-    func prompt(username: String, allowArchive: Bool, deadline: DispatchTime) async -> LoginOldPasswordChoice {
+    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost,
+                deadline: DispatchTime) async -> LoginOldPasswordChoice {
         guard DispatchTime.now() < deadline, !Task.isCancelled, isEngineLive() else { return .failed }
         struct PromptState {
             var finished = false
@@ -207,7 +230,8 @@ final class SecurityAgentOldPasswordPrompter: LoginOldPasswordPrompting, @unchec
                         return
                     }
                     guard let view = OldPasswordPluginView(callbacks: self.callbacks, engineRef: self.engine,
-                                                           allowArchive: allowArchive, completion: resolve) else {
+                                                           allowArchive: allowArchive, host: host,
+                                                           completion: resolve) else {
                         oldPasswordPromptLog.error("old-password prompt: SFAuthorizationPluginView init returned nil")
                         KeyBridgeLog.record(.failed, category: .authPlugin)
                         resolve(.failed)

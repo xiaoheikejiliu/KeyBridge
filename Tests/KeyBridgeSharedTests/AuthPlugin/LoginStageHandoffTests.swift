@@ -73,14 +73,19 @@ private final class MockEngineIO: LoginEngineIO, @unchecked Sendable {
 
 private struct MockPrompter: LoginOldPasswordPrompting {
     var delay: Duration = .zero
+    let onPrompt: @Sendable (String, LoginPromptHost) -> Void
     let makeChoice: @Sendable (Bool) -> LoginOldPasswordChoice
 
-    init(delay: Duration = .zero, makeChoice: @escaping @Sendable (Bool) -> LoginOldPasswordChoice) {
+    init(delay: Duration = .zero, onPrompt: @escaping @Sendable (String, LoginPromptHost) -> Void = { _, _ in },
+         makeChoice: @escaping @Sendable (Bool) -> LoginOldPasswordChoice) {
         self.delay = delay
+        self.onPrompt = onPrompt
         self.makeChoice = makeChoice
     }
 
-    func prompt(username: String, allowArchive: Bool, deadline: DispatchTime) async -> LoginOldPasswordChoice {
+    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost,
+                deadline: DispatchTime) async -> LoginOldPasswordChoice {
+        onPrompt(username, host)
         // 模拟用户在提示框里花的时间。
         if delay > .zero { try? await Task.sleep(for: delay) }
         return makeChoice(allowArchive)
@@ -290,6 +295,37 @@ final class LoginStageHandoffTests: XCTestCase {
         XCTAssertEqual(late.results, [.allow])
         XCTAssertTrue(late.hints.isEmpty)
         XCTAssertEqual(strictAudit.recentEvents().last?.errorCode, .timedOut)
+    }
+
+    func testDriftPromptTellsTheLoginWindowWhichUserItIsAndClearsThatAfterwards() async {
+        let mocks = StageMocks()
+        mocks.configure { $0.drift = .drifted }
+        let (controller, _) = makeController(snapshot: makeSnapshot(), mocks: mocks)
+        let seen = OSAllocatedUnfairLock(initialState: [(host: LoginPromptHost, suggested: [UInt8]?)]())
+
+        // 真实登录窗口：SecurityAgent 写入的 authorize-right 带结尾 NUL。
+        let io = MockEngineIO()
+        io.setRawHint(key: LoginEngineHintKey.authorizeRight, bytes: Array("system.login.console".utf8) + [0])
+        await controller.runLogin(io: io, prompt: MockPrompter(onPrompt: { _, host in
+            let suggested = io.hints[LoginEngineHintKey.suggestedUser]
+            seen.withLock { $0.append((host, suggested)) }
+        }) { _ in .cancelled })
+        // 登录窗口按 suggested-user 显示插件界面上方的用户；不写就显示上一个登录的人。
+        XCTAssertEqual(seen.withLock { $0.first?.host }, .loginWindow)
+        XCTAssertEqual(seen.withLock { $0.first?.suggested }, Array("alice".utf8) + [0])
+        XCTAssertNil(io.hints[LoginEngineHintKey.suggestedUser], "提示框结束后要清掉，免得重试登录时用户列表只剩一个人")
+        XCTAssertTrue(io.clearedKeys.contains(LoginEngineHintKey.suggestedUser))
+
+        // 其他授权（实验室测试入口、普通认证对话框）按对话框样式显示。
+        let dialog = MockEngineIO()
+        dialog.setRawHint(key: LoginEngineHintKey.authorizeRight, bytes: Array("com.keybridge.lab.login".utf8))
+        await controller.runLogin(io: dialog, prompt: MockPrompter(onPrompt: { _, host in
+            seen.withLock { $0.append((host, nil)) }
+        }) { _ in .cancelled })
+        await controller.runLogin(io: MockEngineIO(), prompt: MockPrompter(onPrompt: { _, host in
+            seen.withLock { $0.append((host, nil)) }
+        }) { _ in .cancelled })
+        XCTAssertEqual(seen.withLock { $0.map(\.host) }, [.loginWindow, .dialog, .dialog])
     }
 
     func testDriftedPromptDistinguishesUserCancelFromInternalFailure() async {
