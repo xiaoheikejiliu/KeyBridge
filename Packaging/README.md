@@ -6,6 +6,15 @@
 - 在专用 macOS 构建机上，`./Packaging/build.sh --unsigned` 生成仅用于检查的包。生产构建须同时用 `--sign-app`、`--sign-pkg` 指定 Team `HX9QCZ9RCK` 的完整 Developer ID Application / Developer ID Installer 证书名称。产物默认为 `.build/packaging/KeyBridge-<版本>.pkg`，可用 `--output` 指定用户可写目录。暂存与清理仅在 macOS 用户私有临时目录下进行；目录身份不符时跳过清理并报错。脚本不会安装产物或执行安装钩子。
 - 包内为 macOS 13+ 的 arm64 / x86_64 Release 产物。生产发布前须另行完成 Apple 公证、装订和 MDM 试点验证。预装/后装钩子仅支持当前启动卷；不会加载服务，不会注册登录机制。现有 `/usr/local/bin` 如由非 root 所有、可由非 root 写入或为符号链接，安装会拒绝；不要为绕开检查而批量改动已有工具的权限。
 
+## 公证
+
+`./Packaging/notarize.sh` 先在本地预检：安装包要有 Developer ID Installer 签名和可信时间戳，包内每个可执行文件都要有团队签名、强化运行时和时间戳。预检通过后提交 Apple 公证，等待结果；通过后装订票据，用 `spctl` 确认结果为 `Notarized Developer ID`，并在包旁写出 `.sha256`。
+
+- 首次运行会询问开发者账号的 Apple ID（团队 `HX9QCZ9RCK`），再由 `notarytool` 提示输入 App 专用密码。凭据只存进本机登录钥匙串，配置名默认 `keybridge-notary`，不进命令行参数。
+- `--check-only` 只做预检，不联系 Apple；`--release <tag>` 会在装订后覆盖上传 GitHub Release 里的 pkg 和 `.sha256`。
+- 公证没通过时，脚本会打印 Apple 返回的问题清单。
+- MDM 下发的包不带下载隔离属性，Gatekeeper 不做公证检查，一般可以不公证；浏览器下载后双击安装时必须公证。仍建议发布前都做公证。
+
 ## 下发设备策略
 
 从[客户端策略模板](../Profiles/com.keybridge.client.example.mobileconfig)复制一份，替换示例域名，确认 LDAPS 主机、受信 CA 与 KDC 路由。保留 `allowJITAdminElevation=false` 和空 `adminGroups`；模板不会自行启用 JIT 提权或注册登录机制。
