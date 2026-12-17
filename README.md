@@ -1,5 +1,7 @@
 ![KeyBridge 品牌封面：面向内网 Active Directory 的 macOS 身份认证客户端](docs/assets/banner.jpeg)
 
+<img src="Branding/KeyBridgeLogo.png" alt="KeyBridge 标志" width="80">
+
 # KeyBridge
 
 > 面向纯内网 Active Directory 环境的 macOS 免加域身份认证与密码同步客户端。

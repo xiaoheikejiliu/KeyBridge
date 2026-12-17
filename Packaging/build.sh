@@ -136,6 +136,10 @@ if ((!dry_run)); then
         fail '暂存的 Agent 图标缺失或与源文件不符'
     [[ $(/usr/bin/plutil -extract CFBundleIconFile raw -expect string -- "$agent/Contents/Info.plist") == AppIcon ]] ||
         fail 'Agent 的 CFBundleIconFile 未指向 AppIcon'
+    for bundle in "$agent" "$plugin"; do
+        /usr/bin/cmp -s "$root/Branding/KeyBridgeLogo.png" "$bundle/Contents/Resources/KeyBridgeLogo.png" ||
+            fail "暂存的品牌 logo 缺失或与 Branding/KeyBridgeLogo.png 不符：${bundle##*/}"
+    done
     version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -n -- "$agent/Contents/Info.plist")
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '无效的包版本'
 fi

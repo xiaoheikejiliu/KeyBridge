@@ -60,7 +60,19 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
             if host == .loginWindow {
                 title.attributedStringValue = Self.loginWindowText(Self.message, font: title.font)
             }
-            title.frame = NSRect(x: 0, y: allowArchive ? 70 : 40, width: width, height: 52)
+            // 说明文字左侧放品牌 logo，让用户知道是 KeyBridge 在要旧密码；资源缺失时文字占满整行。
+            let titleY: CGFloat = allowArchive ? 70 : 40
+            var textX: CGFloat = 0
+            if let logo = Bundle(for: OldPasswordPluginView.self).image(forResource: "KeyBridgeLogo") {
+                let side: CGFloat = 32
+                let mark = NSImageView(frame: NSRect(x: 0, y: titleY + (52 - side) / 2, width: side, height: side))
+                mark.image = logo
+                mark.imageScaling = .scaleProportionallyUpOrDown
+                mark.setAccessibilityElement(false)
+                root.addSubview(mark)
+                textX = side + 8
+            }
+            title.frame = NSRect(x: textX, y: titleY, width: width - textX, height: 52)
             title.autoresizingMask = [.width]
 
             let field = NSSecureTextField(frame: NSRect(x: 0, y: allowArchive ? 36 : 6, width: width, height: 24))

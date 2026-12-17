@@ -58,6 +58,11 @@ def check_static():
     nib = re.search(r'INFOPLIST_KEY_NSMainNibFile: (\S+)', plugin)
     assert nib and (ROOT / 'Sources/KeyBridgeAuthPlugin/Resources' / (nib.group(1) + '.xib')).is_file()
     print('PASS: 授权插件声明并携带主 nib')
+    # 菜单栏、凭据窗口和登录窗口旧密码界面都显示品牌 logo，两个目标都要把它打进包。
+    agent = spec[spec.index('  KeyBridgeAgent:'):spec.index('  KeyBridgeDaemon:')]
+    assert 'path: Branding/KeyBridgeLogo.png' in agent and 'path: Branding/KeyBridgeLogo.png' in plugin
+    assert (ROOT / 'Branding/KeyBridgeLogo.png').is_file()
+    print('PASS: Agent 和授权插件都携带品牌 logo')
 
 
 def check_plans(temp):

@@ -29,6 +29,9 @@ targets:
         excludes: [Resources]
       - path: Sources/KeyBridgeAgent/Resources/AppIcon.icns
         buildPhase: resources
+      # 品牌 logo（菜单栏、凭据窗口）；源图和生成脚本在 Branding/。
+      - path: Branding/KeyBridgeLogo.png
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.agent
@@ -53,7 +56,11 @@ targets:
   KeyBridgeAuthPlugin:
     templates: [KeyBridgeProduct]
     type: bundle
-    sources: [Sources/KeyBridgeAuthPlugin]
+    sources:
+      - path: Sources/KeyBridgeAuthPlugin
+      # 登录窗口旧密码界面左侧的品牌 logo。
+      - path: Branding/KeyBridgeLogo.png
+        buildPhase: resources
     dependencies:
       - sdk: Security.framework
       - sdk: SecurityInterface.framework
