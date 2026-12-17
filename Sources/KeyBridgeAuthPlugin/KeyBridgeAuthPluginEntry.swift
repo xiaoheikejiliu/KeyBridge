@@ -96,6 +96,7 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
             status = errSecSuccess
         }
         engineLock.unlock()
+        if running != nil { oldPasswordPromptLog.notice("mechanism deactivated while running") }
         running?.cancel()
         return status
     }

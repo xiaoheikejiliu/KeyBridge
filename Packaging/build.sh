@@ -93,6 +93,12 @@ for target in KeyBridgeAgent KeyBridgeDaemon KeyBridgeMigrator KeyBridgeAuthPlug
 done
 
 products="$work/DerivedData/Build/Products/Release"
+if ((!dry_run)); then
+    # 授权插件的旧密码界面依赖主 nib：SFAuthorizationPluginView 初始化时加载 NSMainNibFile，失败即返回 nil。
+    main_nib=$(/usr/libexec/PlistBuddy -c 'Print :NSMainNibFile' "$products/KeyBridgeAuth.bundle/Contents/Info.plist" 2>/dev/null) ||
+        fail '授权插件 Info.plist 缺少 NSMainNibFile'
+    [[ -e "$products/KeyBridgeAuth.bundle/Contents/Resources/$main_nib.nib" ]] || fail "授权插件缺少主 nib：$main_nib.nib"
+fi
 stage="$work/root"
 agent="$stage/Applications/KeyBridgeAgent.app"
 daemon="$stage/Library/PrivilegedHelperTools/com.keybridge.daemon"

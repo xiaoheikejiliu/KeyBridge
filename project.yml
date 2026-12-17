@@ -62,4 +62,6 @@ targets:
         PRODUCT_NAME: KeyBridgeAuth
         WRAPPER_EXTENSION: bundle
         PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.authplugin
+        # SFAuthorizationPluginView 初始化时加载本包的主 nib，缺了就返回 nil（旧密码界面永远出不来）。
+        INFOPLIST_KEY_NSMainNibFile: KeyBridgeAuth
 

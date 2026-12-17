@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import subprocess
 import tempfile
@@ -51,6 +52,12 @@ def check_static():
     assert daemon['RunAtLoad'] is True and daemon['KeepAlive'] == {'SuccessfulExit': False}
     assert daemon['MachServices'] == {'com.keybridge.daemon.xpc': True} and daemon['UserName'] == 'root'
     print('PASS: 守护进程开机即启动并在异常退出后拉起')
+    # SFAuthorizationPluginView 初始化会加载插件包的主 nib，缺失时返回 nil，旧密码界面会让 SecurityAgentHelper 崩溃或无法弹出。
+    spec = (ROOT / 'project.yml').read_text()
+    plugin = spec[spec.index('  KeyBridgeAuthPlugin:'):]
+    nib = re.search(r'INFOPLIST_KEY_NSMainNibFile: (\S+)', plugin)
+    assert nib and (ROOT / 'Sources/KeyBridgeAuthPlugin/Resources' / (nib.group(1) + '.xib')).is_file()
+    print('PASS: 授权插件声明并携带主 nib')
 
 
 def check_plans(temp):

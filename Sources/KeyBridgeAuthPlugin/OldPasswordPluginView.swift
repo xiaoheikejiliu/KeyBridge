@@ -5,6 +5,9 @@ import Security
 import SecurityInterface
 import os
 
+/// 旧密码提示框各退出路径的诊断（只记录路径名，不含用户名或口令）。
+let oldPasswordPromptLog = Logger(subsystem: "com.keybridge.client", category: "authPlugin")
+
 /// 当 AD 新域密码已通过、本地密码发生漂移时，在 SecurityAgent 登录窗口原地展示的原生旧口令收集视图。
 /// 不记录用户名或口令，不调用 super.buttonPressed（由外层单次 SetResult 状态机统一裁决）。
 final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendable {
@@ -15,36 +18,44 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     private var secretField: NSSecureTextField?
     private var archiveCheckbox: NSButton?
 
-    init(callbacks: UnsafePointer<AuthorizationCallbacks>, engineRef: AuthorizationEngineRef,
-         allowArchive: Bool, completion: @escaping @Sendable (LoginOldPasswordChoice) -> Void) {
+    /// 系统的 initWithCallbacks:andEngineRef: 可能返回 nil（导入为 init!）。非可失败初始化器会在这里
+    /// 隐式解包触发 SIGTRAP，直接打崩 SecurityAgentHelper；改为可失败，由调用方按 .failed 降级放行。
+    init?(callbacks: UnsafePointer<AuthorizationCallbacks>, engineRef: AuthorizationEngineRef,
+          allowArchive: Bool, completion: @escaping @Sendable (LoginOldPasswordChoice) -> Void) {
         self.allowArchive = allowArchive
         self.completion = completion
         super.init(callbacks: callbacks, andEngineRef: engineRef)
     }
 
+    static let contentWidth: CGFloat = 256
+
     deinit {
-        finish(.failed)
+        finish(.failed, path: "released")
     }
 
     override func view(for type: SFViewType) -> NSView {
         MainActor.assumeIsolated {
             if let container { return container }
-            let root = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: allowArchive ? 108 : 78))
-            let title = NSTextField(labelWithString: "检测到域密码已更新，请输入旧的 Mac 本地密码以同步钥匙串与磁盘解锁：")
-            title.lineBreakMode = .byWordWrapping
-            title.maximumNumberOfLines = 2
-            title.frame = NSRect(x: 0, y: allowArchive ? 68 : 38, width: 340, height: 36)
+            // 新版 SecurityAgent 对话框的内容区只有约 260pt 宽，且不会替插件缩放视图：按窄宽度排版并随容器伸缩。
+            let width = Self.contentWidth
+            let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: allowArchive ? 126 : 96))
+            let title = NSTextField(wrappingLabelWithString: "域密码已更新。请输入旧的 Mac 登录密码，用于同步钥匙串和磁盘解锁：")
+            title.maximumNumberOfLines = 3
+            title.frame = NSRect(x: 0, y: allowArchive ? 70 : 40, width: width, height: 52)
+            title.autoresizingMask = [.width]
 
-            let field = NSSecureTextField(frame: NSRect(x: 0, y: allowArchive ? 34 : 6, width: 340, height: 24))
+            let field = NSSecureTextField(frame: NSRect(x: 0, y: allowArchive ? 36 : 6, width: width, height: 24))
+            field.autoresizingMask = [.width]
             field.placeholderString = "旧本地密码"
             root.addSubview(title)
             root.addSubview(field)
             self.secretField = field
 
             if allowArchive {
-                let check = NSButton(checkboxWithTitle: "忘记旧密码：归档旧钥匙串并创建新登录钥匙串",
+                let check = NSButton(checkboxWithTitle: "忘了旧密码：归档旧钥匙串并新建",
                                      target: self, action: #selector(toggleArchive))
-                check.frame = NSRect(x: 0, y: 4, width: 340, height: 22)
+                check.frame = NSRect(x: 0, y: 4, width: width, height: 22)
+                check.autoresizingMask = [.width]
                 root.addSubview(check)
                 self.archiveCheckbox = check
             }
@@ -59,6 +70,12 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
 
     override func setEnabled(_ inEnabled: Bool) {
         MainActor.assumeIsolated {
+            // 鼠标点 OK 时 SecurityAgent 先禁用插件视图再调 buttonPressed；禁用正在编辑的文本框会丢弃
+            // 字段编辑器里尚未提交的输入，于是读到空密码。禁用前先把输入提交回控件。
+            if !inEnabled, let field = secretField, field.currentEditor() != nil {
+                oldPasswordPromptLog.notice("old-password prompt: committing edit before disable")
+                field.validateEditing()
+            }
             secretField?.isEnabled = inEnabled && archiveCheckbox?.state != .on
             archiveCheckbox?.isEnabled = inEnabled
         }
@@ -68,21 +85,22 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
         MainActor.assumeIsolated {
             if inButtonType == SFButtonTypeCancel {
                 clearField()
-                finish(.cancelled)
+                finish(.cancelled, path: "cancel-button")
                 return
             }
             if allowArchive, archiveCheckbox?.state == .on {
                 clearField()
-                finish(.archiveAndRebuild)
+                finish(.archiveAndRebuild, path: "archive")
                 return
             }
             // 直接从 AppKit 文本字段 UTF-8 缓冲复制到锁页 SecureBuffer，立刻清空字段；
             // 空输入或锁页分配异常均返回 .failed（fail-open 降级），不冒充用户取消。
             guard let field = secretField else {
-                finish(.failed)
+                finish(.failed, path: "no-field")
                 return
             }
             let extracted: SecureBuffer? = autoreleasepool {
+                if field.currentEditor() != nil { field.validateEditing() }
                 let text = field.stringValue as NSString
                 defer { field.stringValue = "" }
                 guard let cstr = text.utf8String else { return nil }
@@ -91,22 +109,22 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
                 return try? SecureBuffer(copying: UnsafeRawBufferPointer(start: cstr, count: len))
             }
             guard let buffer = extracted else {
-                finish(.failed)
+                finish(.failed, path: "empty-input")
                 return
             }
-            finish(.confirmed(buffer))
+            finish(.confirmed(buffer), path: "ok-button")
         }
     }
 
     override func didDeactivate() {
         MainActor.assumeIsolated { clearField() }
-        finish(.failed)
+        finish(.failed, path: "deactivated")
     }
 
     func cancelPrompt() {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.clearField() }
-            self?.finish(.failed)
+            self?.finish(.failed, path: "cancelled-by-engine")
         }
     }
 
@@ -122,13 +140,14 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
         secretField?.stringValue = ""
     }
 
-    private func finish(_ choice: LoginOldPasswordChoice) {
+    private func finish(_ choice: LoginOldPasswordChoice, path: StaticString) {
         let shouldSend = resolved.withLock { done in
             guard !done else { return false }
             done = true
             return true
         }
         if shouldSend {
+            oldPasswordPromptLog.notice("old-password prompt finished: \(String(describing: path), privacy: .public)")
             completion(choice)
         } else if case let .confirmed(buffer) = choice {
             buffer.wipe()
@@ -173,6 +192,7 @@ final class SecurityAgentOldPasswordPrompter: LoginOldPasswordPrompting, @unchec
                     }
                 }
                 DispatchQueue.global().asyncAfter(deadline: deadline) {
+                    if state.withLock({ !$0.finished }) { oldPasswordPromptLog.notice("old-password prompt: timed out") }
                     let view = state.withLock { s -> OldPasswordPluginView? in
                         s.cancelled = true
                         return s.view
@@ -186,8 +206,13 @@ final class SecurityAgentOldPasswordPrompter: LoginOldPasswordPrompting, @unchec
                         resolve(.failed)
                         return
                     }
-                    let view = OldPasswordPluginView(callbacks: self.callbacks, engineRef: self.engine,
-                                                     allowArchive: allowArchive, completion: resolve)
+                    guard let view = OldPasswordPluginView(callbacks: self.callbacks, engineRef: self.engine,
+                                                           allowArchive: allowArchive, completion: resolve) else {
+                        oldPasswordPromptLog.error("old-password prompt: SFAuthorizationPluginView init returned nil")
+                        KeyBridgeLog.record(.failed, category: .authPlugin)
+                        resolve(.failed)
+                        return
+                    }
                     let attached = state.withLock { s -> Bool in
                         guard !s.finished && !s.cancelled else { return false }
                         s.view = view
