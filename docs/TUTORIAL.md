@@ -124,13 +124,7 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
      --sign-pkg "Developer ID Installer: <名称> (HX9QCZ9RCK)"
    ```
    构建产物默认输出至 `.build/packaging/KeyBridge-<版本>.pkg`（通用二进制 `arm64 + x86_64`，支持 macOS 13+）。
-3. **公证并装订（浏览器下载、双击安装时必须做；MDM 下发的包一般可以不做，仍建议做）**：
-   ```bash
-   ./Packaging/notarize.sh --check-only          # 只做本地签名预检，不联系 Apple
-   ./Packaging/notarize.sh --release <tag>       # 公证、装订，并覆盖上传到该 GitHub Release
-   ```
-   首次运行会询问开发者账号的 Apple ID，并由 `notarytool` 提示输入 App 专用密码，凭据只存进本机登录钥匙串。
-4. **本地静态与夹具验收（无系统写入）**：
+3. **本地静态与夹具验收（无系统写入）**：
    ```bash
    python3 Packaging/check.py
    ```
