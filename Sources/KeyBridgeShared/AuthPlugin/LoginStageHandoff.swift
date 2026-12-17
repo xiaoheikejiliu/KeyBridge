@@ -184,7 +184,15 @@ public struct LoginStageController: Sendable {
         let result: LoginResult
         let event: AuditEvent
         let handoff: PendingHandoff?
+        /// AD 已在网络预算内确认新密码且本地仍是旧密码：需在预算之外向用户询问旧密码。
+        var needsOldPassword = false
     }
+
+    /// 旧密码提示框的交互时限。用户输入不占网络预算（预算只有几秒），超时按 fail-open 放行。
+    static let defaultOldPasswordPromptTimeout: TimeInterval = 120
+    /// 用户确认后提交 handoff 与特权 apply 复验所用的时间窗。
+    static let handoffWindow: TimeInterval = 5
+    private let oldPasswordPromptTimeout: TimeInterval
 
     public init(resetPolicy: KeychainResetPolicy = .deny, audit: AuditCollector = .shared) {
         self.init(
@@ -235,7 +243,9 @@ public struct LoginStageController: Sendable {
          authorizeJIT: @escaping @Sendable (JITAccountPlan) -> JITWriteAuthorization?,
          resetPolicy: KeychainResetPolicy = .deny,
          effectiveUID: @escaping @Sendable () -> uid_t = { geteuid() },
-         audit: AuditCollector = .shared) {
+         audit: AuditCollector = .shared,
+         oldPasswordPromptTimeout: TimeInterval = LoginStageController.defaultOldPasswordPromptTimeout) {
+        self.oldPasswordPromptTimeout = oldPasswordPromptTimeout
         self.loadSnapshot = loadSnapshot
         self.makeRouting = makeRouting
         self.kerberos = kerberos
@@ -303,21 +313,28 @@ public struct LoginStageController: Sendable {
             // 后台工作任务不持有 LoginEngineIO，杜绝超时后迟到写 Hint。
             let outcome = await AuthRoutingDecisionEngine.executeWithFallback(budget: budget) { remaining in
                 await self.evaluateLogin(username: username, realm: realm, secret: loaded, snapshot: snapshot,
-                                         budget: budget, remaining: remaining, prompt: prompt)
+                                         budget: budget, remaining: remaining)
             }
             switch outcome {
             case .fallbackToLocal:
                 result = .allow
                 event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
-            case let .completed(evaluation):
+            case let .completed(networkEvaluation):
+                var evaluation = networkEvaluation
+                var commitBudget = budget
+                if networkEvaluation.needsOldPassword {
+                    // 等用户输入旧密码不能算进几秒的网络预算，否则提示框刚弹出就被超时关掉。
+                    evaluation = await evaluateDrift(username: username, prompt: prompt)
+                    commitBudget = LoginBudget(Self.handoffWindow)
+                }
                 defer { evaluation.handoff?.wipe() }
-                guard !budget.expired, !Task.isCancelled else {
+                guard !commitBudget.expired, !Task.isCancelled else {
                     result = .allow
                     event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .timedOut)
                     return
                 }
                 if let pending = evaluation.handoff {
-                    if commitHandoff(pending, to: io, budget: budget) {
+                    if commitHandoff(pending, to: io, budget: commitBudget) {
                         handoffCommitted = true
                         result = evaluation.result
                         event = evaluation.event
@@ -436,8 +453,7 @@ public struct LoginStageController: Sendable {
     }
 
     private func evaluateLogin(username: String, realm: String, secret: SecureBuffer,
-                               snapshot: ConfigSnapshot, budget: LoginBudget, remaining: TimeInterval,
-                               prompt: any LoginOldPasswordPrompting) async -> LoginEvaluation {
+                               snapshot: ConfigSnapshot, budget: LoginBudget, remaining: TimeInterval) async -> LoginEvaluation {
         let principal = username + "@" + realm
         do {
             let client = try kerberos(principal, snapshot.config, remaining)
@@ -484,7 +500,9 @@ public struct LoginStageController: Sendable {
         case .localAccountMissing:
             return await evaluateJIT(username: username, snapshot: snapshot, budget: budget)
         case .drifted:
-            return await evaluateDrift(username: username, budget: budget, prompt: prompt)
+            return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
+                                                           errorCode: .internalFailure),
+                         handoff: nil, needsOldPassword: true)
         }
     }
 
@@ -528,15 +546,17 @@ public struct LoginStageController: Sendable {
         }
     }
 
-    private func evaluateDrift(username: String, budget: LoginBudget,
-                               prompt: any LoginOldPasswordPrompting) async -> LoginEvaluation {
+    private func evaluateDrift(username: String, prompt: any LoginOldPasswordPrompting) async -> LoginEvaluation {
         let canArchive = resetPolicy == .allowArchiveAndRebuild
-        let choice = await prompt.prompt(username: username, allowArchive: canArchive, deadline: budget.deadline)
-        guard !budget.expired else {
+        let promptDeadline = DispatchTime.now() + oldPasswordPromptTimeout
+        let choice = await prompt.prompt(username: username, allowArchive: canArchive, deadline: promptDeadline)
+        guard DispatchTime.now() < promptDeadline, !Task.isCancelled else {
             if case let .confirmed(oldBuffer) = choice { oldBuffer.wipe() }
             return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
                                                            errorCode: .timedOut), handoff: nil)
         }
+        // 特权 apply 从用户确认这一刻起另有独立时间窗，不沿用已耗尽的网络预算。
+        let handoffDeadline = LoginBudget(Self.handoffWindow).deadline
         switch choice {
         case .cancelled:
             return .init(result: .userCanceled, event: AuditEvent(kind: .passwordSync, outcome: .blocked), handoff: nil)
@@ -548,7 +568,7 @@ public struct LoginStageController: Sendable {
                 return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
                                                                errorCode: .policyRejected), handoff: nil)
             }
-            let intent = LoginStageIntent(action: .syncArchive, username: username, deadline: budget.deadline)
+            let intent = LoginStageIntent(action: .syncArchive, username: username, deadline: handoffDeadline)
             return .init(result: .allow, event: AuditEvent(kind: .authentication, outcome: .success),
                          handoff: PendingHandoff(intent: intent, oldSecret: nil))
         case let .confirmed(oldBuffer):
@@ -557,7 +577,7 @@ public struct LoginStageController: Sendable {
                 return .init(result: .allow, event: AuditEvent(kind: .passwordSync, outcome: .degraded,
                                                                errorCode: .syncFailed), handoff: nil)
             }
-            let intent = LoginStageIntent(action: .syncReencrypt, username: username, deadline: budget.deadline)
+            let intent = LoginStageIntent(action: .syncReencrypt, username: username, deadline: handoffDeadline)
             return .init(result: .allow, event: AuditEvent(kind: .authentication, outcome: .success),
                          handoff: PendingHandoff(intent: intent, oldSecret: oldBuffer))
         }

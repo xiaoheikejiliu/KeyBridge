@@ -72,10 +72,18 @@ private final class MockEngineIO: LoginEngineIO, @unchecked Sendable {
 }
 
 private struct MockPrompter: LoginOldPasswordPrompting {
+    var delay: Duration = .zero
     let makeChoice: @Sendable (Bool) -> LoginOldPasswordChoice
 
+    init(delay: Duration = .zero, makeChoice: @escaping @Sendable (Bool) -> LoginOldPasswordChoice) {
+        self.delay = delay
+        self.makeChoice = makeChoice
+    }
+
     func prompt(username: String, allowArchive: Bool, deadline: DispatchTime) async -> LoginOldPasswordChoice {
-        makeChoice(allowArchive)
+        // 模拟用户在提示框里花的时间。
+        if delay > .zero { try? await Task.sleep(for: delay) }
+        return makeChoice(allowArchive)
     }
 }
 
@@ -199,7 +207,9 @@ final class LoginStageHandoffTests: XCTestCase {
 
     private func makeController(snapshot: ConfigSnapshot, mocks: StageMocks, online: Bool = true,
                                 resetPolicy: KeychainResetPolicy = .deny, euid: uid_t = 0,
-                                routingCreations: OSAllocatedUnfairLock<Int>? = nil) -> (LoginStageController, AuditCollector) {
+                                routingCreations: OSAllocatedUnfairLock<Int>? = nil,
+                                promptTimeout: TimeInterval = LoginStageController.defaultOldPasswordPromptTimeout)
+        -> (LoginStageController, AuditCollector) {
         let audit = AuditCollector()
         let jit = LoginJITBackend(runner: mocks, directory: mocks, effectiveUID: { euid }, lane: JITWriteLane())
         let sync = LoginSyncBackend(verifier: mocks, updater: mocks, keychain: mocks,
@@ -222,7 +232,8 @@ final class LoginStageHandoffTests: XCTestCase {
             authorizeJIT: { JITWriteAuthorization.simulated(for: $0) },
             resetPolicy: resetPolicy,
             effectiveUID: { euid },
-            audit: audit
+            audit: audit,
+            oldPasswordPromptTimeout: promptTimeout
         )
         return (controller, audit)
     }
@@ -252,6 +263,33 @@ final class LoginStageHandoffTests: XCTestCase {
         XCTAssertEqual(mocks.verifiedGUID, expectedGUID)
         XCTAssertEqual(audit.recentEvents().last?.kind, .passwordSync)
         XCTAssertEqual(audit.recentEvents().last?.outcome, .success)
+    }
+
+    func testOldPasswordPromptHasItsOwnTimeLimitOutsideTheNetworkBudget() async throws {
+        let mocks = StageMocks()
+        mocks.configure { $0.drift = .drifted }
+        // 网络预算 0.5 秒；用户花 1 秒输入旧密码，handoff 仍须提交，apply 仍须完成同步。
+        let (controller, audit) = makeController(snapshot: makeSnapshot(overrides: ["networkTimeout": 0.5]), mocks: mocks)
+        let io = MockEngineIO()
+        let prompt = MockPrompter(delay: .seconds(1)) { _ in
+            var bytes = Array("OldLocalPass!1".utf8)
+            return .confirmed(try! SecureBuffer(consuming: &bytes))
+        }
+        await controller.runLogin(io: io, prompt: prompt)
+        XCTAssertEqual(io.results, [.allow])
+        XCTAssertNotNil(io.hints[LoginEngineHintKey.stageIntent], "用户输入耗时超过网络预算也必须提交 handoff")
+        XCTAssertNotNil(io.hints[LoginEngineHintKey.oldCredential])
+        await controller.runApply(io: io)
+        XCTAssertEqual(audit.recentEvents().last?.kind, .passwordSync)
+        XCTAssertEqual(audit.recentEvents().last?.outcome, .success)
+
+        // 超过提示框自己的时限：fail-open 放行，不留任何 Hint。
+        let (strict, strictAudit) = makeController(snapshot: makeSnapshot(), mocks: mocks, promptTimeout: 0.2)
+        let late = MockEngineIO()
+        await strict.runLogin(io: late, prompt: prompt)
+        XCTAssertEqual(late.results, [.allow])
+        XCTAssertTrue(late.hints.isEmpty)
+        XCTAssertEqual(strictAudit.recentEvents().last?.errorCode, .timedOut)
     }
 
     func testDriftedPromptDistinguishesUserCancelFromInternalFailure() async {
