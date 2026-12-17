@@ -25,6 +25,8 @@ public enum AgentPasswordResult: Equatable, Sendable {
     case synced(fileVaultConfirmed: Bool)
     public static var synced: Self { .synced(fileVaultConfirmed: true) }
     case authenticationFailed, changeFailed, confirmedOldPassword
+    /// 域改密被明确拒绝，域口令未变：当前口令不正确，或新口令不符合域策略。
+    case incorrectOldPassword, newPasswordRejected
     case indeterminate(PasswordChangeResolution.Reason)
     case localSyncUnconfirmed(domainChanged: Bool)
     case keychainNotUpdated
@@ -76,6 +78,8 @@ public struct AgentPasswordWorkflow: Sendable {
                 return .confirmedOldPassword
             }
         } catch is CancellationError { return .cancelled }
+          catch KerberosError.incorrectPassword { return .incorrectOldPassword }
+          catch KerberosError.passwordChangeRejected { return .newPasswordRejected }
           catch { return .changeFailed }
         return await sync(old, new, domainChanged: true)
     }

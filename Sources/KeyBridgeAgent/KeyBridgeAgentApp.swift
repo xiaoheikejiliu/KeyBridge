@@ -133,6 +133,8 @@ extension AgentPasswordResult {
         case .manualSyncDisabled: "策略已禁用手动同步"
         case .authenticationFailed: "域认证未通过，请检查凭据和网络"
         case .changeFailed: "域改密未成功，未执行本地同步"
+        case .incorrectOldPassword: "当前密码不正确，域密码未修改"
+        case .newPasswordRejected: "域未接受新密码：请检查长度、复杂度、是否最近用过，并确认当前密码无误。域密码未修改"
         case .confirmedOldPassword: "旧域密码仍有效，未执行本地同步"
         case .indeterminate: "域改密结果未知，未同步。请先核实域密码，勿重复改密"
         case .localSyncUnconfirmed(true): "域密码已更新，本地同步未确认，未更新钥匙串"

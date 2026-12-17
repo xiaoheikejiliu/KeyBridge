@@ -28,7 +28,8 @@ struct AppleGSS: GSSOperating {
                     var detail: Unmanaged<CFError>?
                     try beforeSubmit()
                     let major = gss_aapl_change_password(name, &mechanism, attrs, &detail)
-                    try check(major, detail)
+                    let error = detail?.takeRetainedValue()
+                    guard major == 0 else { throw KerberosError.from(major: major, detail: error, changingPassword: true) }
                 }
             }
         }
