@@ -84,9 +84,18 @@ KeyBridge 依赖纯内网 AD，且**严格禁止明文 LDAP（389）**。请确�
 | **LDAPS (TCP 636)** | SASL/GSSAPI 绑定查询密码到期时间、账号状态与 `memberOf` | **强制校验证书主机名与企业根 CA** |
 
 ### 在虚拟机内信任企业根 CA 证书
-将 AD 域控（AD CS）的根 CA 证书（`.cer` / `.crt`）拷入虚拟机并写入系统钥匙串：
+生产环境请用 **MDM 下发**根证书（`com.apple.security.root` 载荷），MDM 下发的根证书对 SSL 完全受信。
+
+手动测试时要注意 macOS 27 的两个限制（实验室实测）：
+
+- **手动安装**的描述文件里的根证书，对 SSL 策略只记为「未指定」（`security dump-trust-settings -d` 可见 `Policy OID: SSL → kSecTrustSettingsResultUnspecified`），LDAPS 握手仍会被拒（`-9825`）。
+- 修改系统信任设置必须在**图形会话**里由管理员输入密码确认；`sudo` 或远程 shell 里执行会直接失败（`-60005`）。
+
+因此请在虚拟机桌面的「终端」里以管理员身份运行（会弹出密码框）：
 ```bash
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /path/to/corp-root-ca.cer
+security add-trusted-cert -d -r trustRoot -p ssl /path/to/corp-root-ca.cer
+# 确认 SSL 策略下已受信（应输出 certificate verification successful）
+security verify-cert -c /path/to/dc1.pem -p ssl -s dc1.ad.example.com
 ```
 并在虚拟机内做一次基础连通性预检：
 ```bash
