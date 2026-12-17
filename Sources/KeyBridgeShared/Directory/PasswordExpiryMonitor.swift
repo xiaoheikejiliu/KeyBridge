@@ -33,6 +33,11 @@ public actor PasswordExpiryMonitor {
         AsyncStream(unfolding: { await self.nextUpdate() })
     }
 
+    /// 提醒没送达（比如用户还没允许通知）：撤销去重，下次检查或手动刷新时重新给出。
+    public func deliveryFailed(_ reminder: ExpiryReminder) {
+        planner.deliveryFailed(reminder)
+    }
+
     private func nextUpdate() async -> Update? {
         guard !checking else { return nil }
         checking = true

@@ -71,6 +71,26 @@ final class PasswordPolicyTests: XCTestCase {
         }
     }
 
+    func testUndeliveredReminderIsPlannedAgain() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        var planner = ExpiryNotificationPlanner(thresholds: [14, 7, 3], calendar: calendar)
+        let expiry = now.addingTimeInterval(10 * 86_400)
+        let status = PasswordStatus.valid(expiresAt: expiry, daysRemaining: 10)
+        XCTAssertEqual(planner.reminder(for: status, now: now), .threshold(days: 14))
+        planner.deliveryFailed(.threshold(days: 14))
+        XCTAssertEqual(planner.reminder(for: status, now: now.addingTimeInterval(60)), .threshold(days: 14))
+        XCTAssertNil(planner.reminder(for: status, now: now.addingTimeInterval(120)))
+
+        // 每日提醒同理；过期的回退请求（已有更新的提醒）不生效。
+        let soon = PasswordStatus.valid(expiresAt: now.addingTimeInterval(2 * 86_400), daysRemaining: 2)
+        XCTAssertEqual(planner.reminder(for: soon, now: now), .daily(daysRemaining: 2))
+        planner.deliveryFailed(.daily(daysRemaining: 2))
+        XCTAssertEqual(planner.reminder(for: soon, now: now.addingTimeInterval(60)), .daily(daysRemaining: 2))
+        planner.deliveryFailed(.threshold(days: 14))
+        XCTAssertNil(planner.reminder(for: soon, now: now.addingTimeInterval(120)))
+    }
+
     func testThresholdDeduplicationAndDailyEscalation() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
