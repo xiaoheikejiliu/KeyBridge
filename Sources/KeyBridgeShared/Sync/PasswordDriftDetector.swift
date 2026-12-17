@@ -64,10 +64,11 @@ struct SyncAccount {
               let gid = gid_t(gids[0]), String(gid) == gids[0], gid > 0, gid <= Int32.max else {
             throw KeyBridgeXPCError.accountNotAllowed
         }
-        // 只读漂移验证可能运行在 _securityagent（UID 92）；写路径始终保持调用者 UID 一致性校验。
+        // 只读漂移验证可能运行在 _securityagent（UID 92），读不到认证权威；写路径始终保持调用者 UID 一致性与完整校验。
         let caller = requireCallerMatch ? geteuid() : 0
         let uid = try LocalAccountPolicy.authorize(username: username, recordName: name as String,
-                                                   attributes: details, callerUID: caller)
+                                                   attributes: details, callerUID: caller,
+                                                   authorityHiddenFromCaller: !requireCallerMatch && geteuid() != 0)
         let ids = details[kODAttributeTypeGUID] as? [String]
         return SyncAccount(record: record, uid: uid, gid: gid, home: home,
                            guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil)

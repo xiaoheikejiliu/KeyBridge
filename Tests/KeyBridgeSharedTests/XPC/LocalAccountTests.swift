@@ -68,6 +68,30 @@ final class LocalAccountTests: XCTestCase {
         XCTAssertThrowsError(try authorize(0))
     }
 
+    /// OpenDirectory 不向非 root 返回 AuthenticationAuthority，登录窗口的只读漂移验证跑在 _securityagent（UID 92）。
+    /// 只有声明「对调用者不可见」且确实缺失时才跳过该项；看得到就完整校验，其余条件一律不放宽。
+    func testReadOnlyVerifyToleratesAuthorityHiddenFromNonRoot() throws {
+        var attributes = localUser
+        attributes[kODAttributeTypeAuthenticationAuthority] = nil
+        func readOnly() throws -> uid_t {
+            try LocalAccountPolicy.authorize(username: "amy", recordName: "amy", attributes: attributes as NSDictionary,
+                                             callerUID: 0, authorityHiddenFromCaller: true)
+        }
+        XCTAssertEqual(try readOnly(), 501)
+        XCTAssertThrowsError(try LocalAccountPolicy.authorize(username: "amy", recordName: "amy",
+                                                              attributes: attributes as NSDictionary, callerUID: 0))
+        attributes[kODAttributeTypeAuthenticationAuthority] = [";ShadowHash;HASHLIST:test", ";LocalCachedUser;test"]
+        XCTAssertThrowsError(try readOnly())
+        attributes[kODAttributeTypeAuthenticationAuthority] = [";Kerberosv5;;amy@LKDC;"]
+        XCTAssertThrowsError(try readOnly())
+        attributes[kODAttributeTypeAuthenticationAuthority] = nil
+        attributes[kODAttributeTypeOriginalNodeName] = ["/Active Directory"]
+        XCTAssertThrowsError(try readOnly())
+        attributes[kODAttributeTypeOriginalNodeName] = nil
+        attributes[kODAttributeTypeUniqueID] = ["500"]
+        XCTAssertThrowsError(try readOnly())
+    }
+
     func testRateLimitedCallerNeverReachesDirectory() throws {
         let lookups = OSAllocatedUnfairLock(initialState: 0)
         let service = OpenDirectoryLocalAccountService(limiter: FailureLimiter(limit: 1)) { _, _ in

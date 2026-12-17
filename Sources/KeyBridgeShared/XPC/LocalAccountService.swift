@@ -32,7 +32,17 @@ enum LocalAccountPolicy {
         return "/" + parts.joined(separator: "/")
     }
 
-    static func authorize(username: String, recordName: String, attributes: NSDictionary, callerUID: uid_t) throws -> uid_t {
+    private static func authoritiesAllowed(_ value: Any?, hiddenFromCaller: Bool) -> Bool {
+        guard let authorities = value as? [String] else { return hiddenFromCaller && value == nil }
+        return authorities.contains(where: { $0.lowercased().hasPrefix(";shadowhash;") })
+            && !authorities.contains(where: { $0.lowercased().contains(";localcacheduser;") })
+    }
+
+    /// OpenDirectory 不向非 root 返回 AuthenticationAuthority。只读漂移验证（登录窗口里跑在 _securityagent）
+    /// 可声明 `authorityHiddenFromCaller`：仅当该属性确实缺失时跳过这一项，看得到就照常完整校验；
+    /// 所有写路径都以 root 身份调用且不传此参数，移动账号缓存仍在特权 apply 阶段被拒。
+    static func authorize(username: String, recordName: String, attributes: NSDictionary, callerUID: uid_t,
+                          authorityHiddenFromCaller: Bool = false) throws -> uid_t {
         // 拒绝别名、移动账号缓存、缺失或有歧义的属性；root 只能豁免调用者 UID 一致性。
         guard username == recordName,
               attributes[kODAttributeTypeMetaNodeLocation] as? [String] == [localNode],
@@ -41,9 +51,7 @@ enum LocalAccountPolicy {
               !shell.hasSuffix("/false"), !shell.hasSuffix("/nologin"),
               let home = accountPath(attributes[kODAttributeTypeNFSHomeDirectory]),
               !["/var/empty", "/private/var/empty", "/dev/null"].contains(home),
-              let authorities = attributes[kODAttributeTypeAuthenticationAuthority] as? [String],
-              authorities.contains(where: { $0.lowercased().hasPrefix(";shadowhash;") }),
-              !authorities.contains(where: { $0.lowercased().contains(";localcacheduser;") }),
+              authoritiesAllowed(attributes[kODAttributeTypeAuthenticationAuthority], hiddenFromCaller: authorityHiddenFromCaller),
               let ids = attributes[kODAttributeTypeUniqueID] as? [String], ids.count == 1,
               let uid = uid_t(ids[0]), String(uid) == ids[0], uid >= 501, uid <= Int32.max else { throw KeyBridgeXPCError.accountNotAllowed }
         guard callerUID == 0 || callerUID == uid else { throw KeyBridgeXPCError.permissionDenied }
