@@ -293,6 +293,8 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
      - 输入框有 120 秒时限，不占 5 秒网络预算；超时按放行处理，随后系统会用新密码校验本地账号，所以这次登录会失败，重试即可。
      - 点「取消」会取消本次登录；旧密码输错时同步不会执行，这次登录同样失败，重新登录会再次询问。
      - 排查：`log show --last 10m --predicate 'subsystem == "com.keybridge.client" AND category == "authPlugin"'` 会记录输入框的退出路径（`ok-button`、`cancel-button`、`empty-input`、`deactivated` 等），不含口令。
+     - 同步结果看 `category == "sync"`：成功时依次是 `keychain worker finished: 0` 和 `event=passwordSync outcome=success`。工作进程的其他退出码：10 账号或身份切换失败、11 钥匙串路径不安全、12 输入无效、13 无法启动或超时、14 钥匙串改口令失败。
+     - 钥匙串没同步上时，macOS 登录后会把旧钥匙串改名为 `~/Library/Keychains/login_renamed_1.keychain-db` 并新建空钥匙串（不弹任何提示）。看到这个文件说明那次同步失败，旧数据都在改名后的文件里。
    - **JIT 首次登录建号**：使用从未登录过该虚拟机的 AD 账号在登录窗输入域凭据 -> 自动创建标准本地账号与主目录并进入桌面。
    - **断网容灾**：断开虚拟机虚拟网卡，尝试在登录窗用本地密码登录 -> 应在 `networkTimeout`（≤ 5 秒）内无感降级到本地验证放行。
    - **管理员逃生**：使用 `emergencyEscapeAccounts` 中的 `localadmin` 登录，应直接走本地逃生通道。
