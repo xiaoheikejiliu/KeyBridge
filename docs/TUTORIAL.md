@@ -289,7 +289,10 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    ```
    预期会看到有序的 `KeyBridgeAuth:login` 与 `KeyBridgeAuth:apply,privileged`，且 `/private/var/backups/KeyBridgeAuthDB/` 下已生成原始规则快照。
 5. **建议测试的 4 个登录窗场景**：
-   - **密码漂移同步**：在 Windows/AD 端把测试用户密码改为 `NewPass`，在 macOS 虚拟机登录窗输入新密码 -> 触发 `OldPasswordPluginView` 弹窗输入旧本地密码 -> 登录成功后本地密码、钥匙串同步为 `NewPass`。
+   - **密码漂移同步**：在 Windows/AD 端把测试用户密码改为 `NewPass`，在 macOS 虚拟机登录窗输入新密码 -> 认证对话框里出现「域密码已更新。请输入旧的 Mac 登录密码…」输入框（macOS 27 的新版对话框要先点「使用密码…」才会出现「好」按钮）-> 输入旧本地密码并确认 -> 登录成功后本地密码、钥匙串同步为 `NewPass`。
+     - 输入框有 120 秒时限，不占 5 秒网络预算；超时按放行处理，随后系统会用新密码校验本地账号，所以这次登录会失败，重试即可。
+     - 点「取消」会取消本次登录；旧密码输错时同步不会执行，这次登录同样失败，重新登录会再次询问。
+     - 排查：`log show --last 10m --predicate 'subsystem == "com.keybridge.client" AND category == "authPlugin"'` 会记录输入框的退出路径（`ok-button`、`cancel-button`、`empty-input`、`deactivated` 等），不含口令。
    - **JIT 首次登录建号**：使用从未登录过该虚拟机的 AD 账号在登录窗输入域凭据 -> 自动创建标准本地账号与主目录并进入桌面。
    - **断网容灾**：断开虚拟机虚拟网卡，尝试在登录窗用本地密码登录 -> 应在 `networkTimeout`（≤ 5 秒）内无感降级到本地验证放行。
    - **管理员逃生**：使用 `emergencyEscapeAccounts` 中的 `localadmin` 登录，应直接走本地逃生通道。
