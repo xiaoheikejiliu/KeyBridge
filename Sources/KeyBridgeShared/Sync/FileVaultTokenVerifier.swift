@@ -143,7 +143,7 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
         return .refreshedAndVerified
     }
 
-    private func tokenEnabled(_ username: String) -> Bool? {
+    func tokenEnabled(_ username: String) -> Bool? {
         guard let text = runner.read(.token(username)) else { return nil }
         let lines = text.split(whereSeparator: \.isNewline)
         guard lines.count == 1, let start = lines[0].range(of: "Secure token is ") else { return nil }

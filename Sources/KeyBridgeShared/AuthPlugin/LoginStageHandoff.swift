@@ -207,9 +207,9 @@ public struct LoginStageController: Sendable {
     private let isLocalAdmin: @Sendable (String) -> Bool
     private let localSnapshot: @Sendable () throws -> JITLocalSnapshot
     private let jitBackend: LoginJITBackend
-    private let makeSyncBackend: @Sendable (LoginWriteWindow) -> LoginSyncBackend
+    private let makeSyncBackend: @Sendable (LoginWriteWindow, KeychainResetPolicy) -> LoginSyncBackend
     private let authorizeJIT: @Sendable (JITAccountPlan) -> JITWriteAuthorization?
-    private let resetPolicy: KeychainResetPolicy
+    private let resetPolicy: @Sendable (ConfigSnapshot) -> KeychainResetPolicy
     private let effectiveUID: @Sendable () -> uid_t
     private let audit: AuditCollector
 
@@ -234,7 +234,13 @@ public struct LoginStageController: Sendable {
     static let handoffWindow: TimeInterval = 5
     private let oldPasswordPromptTimeout: TimeInterval
 
-    public init(resetPolicy: KeychainResetPolicy = .deny, audit: AuditCollector = .shared) {
+    /// 「忘了旧密码」能不能用：受管策略打开了 allowKeychainReset，并且已用 keybridge-admin 保存了管理员凭据
+    /// （没有旧密码时只有带 SecureToken 的管理员能重置本地密码）。两个阶段各自从当时的快照判断。
+    public static func effectiveResetPolicy(config: KeyBridgeConfig, adminConfigured: Bool) -> KeychainResetPolicy {
+        config.keychainResetPolicy == .allowArchiveAndRebuild && adminConfigured ? .allowArchiveAndRebuild : .deny
+    }
+
+    public init(audit: AuditCollector = .shared) {
         self.init(
             loadSnapshot: { AuthDBRepairGate.liveManagedSnapshot() },
             makeRouting: { AuthRoutingDecisionEngine() },
@@ -257,15 +263,18 @@ public struct LoginStageController: Sendable {
             localSnapshot: { try LocalDirectoryInspector.localSnapshot() },
             jitBackend: LoginJITBackend(runner: SystemJITCommandRunner(), directory: JITOpenDirectory(),
                                         effectiveUID: { geteuid() }, lane: LoginJITBackend.sharedLane),
-            makeSyncBackend: { window in
+            makeSyncBackend: { window, resetPolicy in
                 LoginSyncBackend(verifier: OpenDirectoryPasswordVerifier(),
-                                 updater: RootWindowedLocalUpdater(),
+                                 updater: RootWindowedLocalUpdater(adminCredential: { try LocalAdminCredentialStore.system.load() }),
                                  keychain: PrivilegedUserKeychainAdapter(beforeCommit: { (try? window.check()) != nil }),
                                  fileVault: SystemFileVaultVerifier(refresher: nil),
                                  resetPolicy: resetPolicy)
             },
             authorizeJIT: { JITWriteAuthorization.acquireForAuthPlugin(for: $0) },
-            resetPolicy: resetPolicy,
+            resetPolicy: { snapshot in
+                Self.effectiveResetPolicy(config: snapshot.config,
+                                          adminConfigured: LocalAdminCredentialStore.system.isConfigured())
+            },
             effectiveUID: { geteuid() },
             audit: audit
         )
@@ -279,9 +288,9 @@ public struct LoginStageController: Sendable {
          isLocalAdmin: @escaping @Sendable (String) -> Bool,
          localSnapshot: @escaping @Sendable () throws -> JITLocalSnapshot,
          jitBackend: LoginJITBackend,
-         makeSyncBackend: @escaping @Sendable (LoginWriteWindow) -> LoginSyncBackend,
+         makeSyncBackend: @escaping @Sendable (LoginWriteWindow, KeychainResetPolicy) -> LoginSyncBackend,
          authorizeJIT: @escaping @Sendable (JITAccountPlan) -> JITWriteAuthorization?,
-         resetPolicy: KeychainResetPolicy = .deny,
+         resetPolicy: @escaping @Sendable (ConfigSnapshot) -> KeychainResetPolicy = { _ in .deny },
          effectiveUID: @escaping @Sendable () -> uid_t = { geteuid() },
          audit: AuditCollector = .shared,
          oldPasswordPromptTimeout: TimeInterval = LoginStageController.defaultOldPasswordPromptTimeout) {
@@ -366,7 +375,8 @@ public struct LoginStageController: Sendable {
                 var commitBudget = budget
                 if networkEvaluation.needsOldPassword {
                     // 等用户输入旧密码不能算进几秒的网络预算，否则提示框刚弹出就被超时关掉。
-                    evaluation = await evaluateDrift(username: username, prompt: prompt, io: io)
+                    evaluation = await evaluateDrift(username: username, resetPolicy: resetPolicy(snapshot),
+                                                     prompt: prompt, io: io)
                     commitBudget = LoginBudget(Self.handoffWindow)
                 }
                 defer { evaluation.handoff?.wipe() }
@@ -610,7 +620,7 @@ public struct LoginStageController: Sendable {
         }
     }
 
-    private func evaluateDrift(username: String, prompt: any LoginOldPasswordPrompting,
+    private func evaluateDrift(username: String, resetPolicy: KeychainResetPolicy, prompt: any LoginOldPasswordPrompting,
                                io: any LoginEngineIO) async -> LoginEvaluation {
         let canArchive = resetPolicy == .allowArchiveAndRebuild
         let host = LoginPromptHost(authorizeRight: io.readHintData(key: LoginEngineHintKey.authorizeRight))
@@ -694,13 +704,13 @@ public struct LoginStageController: Sendable {
             return .init(event: await applyJIT(username: intent.username, snapshot: snapshot,
                                                newSecret: newSecret, window: window, buffers: buffers))
         case .syncReencrypt:
-            return await applySync(username: intent.username, archive: false,
+            return await applySync(username: intent.username, archive: false, resetPolicy: resetPolicy(snapshot),
                                    newSecret: newSecret, oldSecret: oldSecret, window: window, buffers: buffers)
         case .syncArchive:
-            guard resetPolicy == .allowArchiveAndRebuild else {
+            guard resetPolicy(snapshot) == .allowArchiveAndRebuild else {
                 return .init(event: AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .policyRejected))
             }
-            return await applySync(username: intent.username, archive: true,
+            return await applySync(username: intent.username, archive: true, resetPolicy: resetPolicy(snapshot),
                                    newSecret: newSecret, oldSecret: nil, window: window, buffers: buffers)
         }
     }
@@ -748,7 +758,8 @@ public struct LoginStageController: Sendable {
         }
     }
 
-    private func applySync(username: String, archive: Bool, newSecret: SecureBuffer, oldSecret: SecureBuffer?,
+    private func applySync(username: String, archive: Bool, resetPolicy: KeychainResetPolicy,
+                           newSecret: SecureBuffer, oldSecret: SecureBuffer?,
                            window: LoginWriteWindow, buffers: LoginSessionBuffers) async -> ApplyResult {
         do {
             try window.check()
@@ -757,7 +768,7 @@ public struct LoginStageController: Sendable {
             let oldCopy = try oldSecret.map(buffers.copy)
             defer { if let oldCopy { buffers.release(oldCopy) } }
 
-            let coordinator = makeSyncBackend(window).coordinator(window: window)
+            let coordinator = makeSyncBackend(window, resetPolicy).coordinator(window: window)
             let outcome = await coordinator.synchronize(username: username, newPassword: nextCopy,
                                                         oldPassword: oldCopy, forgottenKeychainPassword: archive)
             if outcome.odStatus == .inSync {
@@ -809,10 +820,12 @@ extension SecureBuffer {
 /// 供 root authorizationhost 使用的本地 OpenDirectory 更新器：单次查询锁定同一 ODRecordRef 与非空原始 GUID，
 /// 在 ODRecordChangePassword 真实提交点前再次复核写入窗口，杜绝二次查询漂移与超时写入。
 private struct RootWindowedLocalUpdater: LoginLocalUpdater {
+    /// 「忘了旧密码」时用的管理员凭据（keybridge-admin 保存）；有旧密码时不读。
+    let adminCredential: @Sendable () throws -> LocalAdminCredential
+
     func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer,
                 window: LoginWriteWindow) async throws(LocalUpdateError) -> UUID? {
         defer { oldPassword?.wipe(); newPassword.wipe() }
-        guard let oldPassword else { throw .oldPasswordRequired }
         guard (try? window.check()) != nil else { throw .timedOut }
         guard geteuid() == 0 else { throw .rejected }
         let account: SyncAccount
@@ -825,6 +838,7 @@ private struct RootWindowedLocalUpdater: LoginLocalUpdater {
             throw .rejected
         }
         guard (try? window.check()) != nil else { throw .timedOut }
+        guard let oldPassword else { return try resetWithAdmin(account: account, newPassword: newPassword, window: window) }
         do {
             try oldPassword.withConsumedPassword { oldValue in
                 try newPassword.withConsumedPassword { newValue in
@@ -833,6 +847,40 @@ private struct RootWindowedLocalUpdater: LoginLocalUpdater {
                     let ok = ODRecordChangePassword(account.record, oldValue, newValue, &failure)
                     if let failure { failure.release() }
                     guard ok else { throw LocalUpdateError.rejected }
+                }
+            }
+            return account.guid
+        } catch let error as LocalUpdateError {
+            throw error
+        } catch {
+            throw .rejected
+        }
+    }
+
+    /// 没有旧密码：以有 SecureToken 的本机管理员身份重置（OpenDirectory 会一并更新 SecureToken 和 FileVault 解锁）。
+    private func resetWithAdmin(account: SyncAccount, newPassword: SecureBuffer,
+                                window: LoginWriteWindow) throws(LocalUpdateError) -> UUID? {
+        guard let admin = try? adminCredential() else {
+            KeyBridgeLog.logger(.sync).error("reset: 没有可用的管理员凭据")
+            throw .oldPasswordRequired
+        }
+        defer { admin.password.wipe() }
+        do {
+            try admin.password.withConsumedPassword { adminValue in
+                try newPassword.withConsumedPassword { newValue in
+                    guard (try? window.check()) != nil else { throw LocalUpdateError.timedOut }
+                    var failure: Unmanaged<CFError>?
+                    guard ODRecordSetNodeCredentials(account.record, admin.username as CFString, adminValue, &failure) else {
+                        if let failure { failure.release() }
+                        KeyBridgeLog.logger(.sync).error("reset: 管理员凭据被拒绝")
+                        throw LocalUpdateError.rejected
+                    }
+                    let ok = ODRecordChangePassword(account.record, nil, newValue, &failure)
+                    if let failure { failure.release() }
+                    guard ok else {
+                        KeyBridgeLog.logger(.sync).error("reset: 用管理员凭据重置本地密码失败")
+                        throw LocalUpdateError.rejected
+                    }
                 }
             }
             return account.guid

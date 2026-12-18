@@ -53,6 +53,14 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.migrator
         CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+  KeyBridgeAdmin:
+    templates: [KeyBridgeProduct]
+    type: tool
+    sources: [Sources/KeyBridgeAdmin]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.keybridge.admin
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
   KeyBridgeAuthPlugin:
     templates: [KeyBridgeProduct]
     type: bundle

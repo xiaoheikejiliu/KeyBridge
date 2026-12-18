@@ -184,7 +184,7 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    ```bash
    sudo installer -pkg /path/to/KeyBridge-0.1.0.pkg -target /
    ```
-   > **安装安全前提**：`preinstall` 钩子会校验 `/Applications/KeyBridgeAgent.app`、`/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle`、`/Library/PrivilegedHelperTools/com.keybridge.daemon`、`/usr/local/bin/keybridge-migrate`、`/Library/Application Support/KeyBridge` 及其父目录均不能是符号链接、不能由非 root 所有或被组/其他用户写入（`/Applications` 允许 `root:admin`）。
+   > **安装安全前提**：`preinstall` 钩子会校验 `/Applications/KeyBridgeAgent.app`、`/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle`、`/Library/PrivilegedHelperTools/com.keybridge.daemon`、`/usr/local/bin/keybridge-migrate`、`/usr/local/bin/keybridge-admin`、`/Library/Application Support/KeyBridge` 及其父目录均不能是符号链接、不能由非 root 所有或被组/其他用户写入（`/Applications` 允许 `root:admin`）。
 
    安装后脚本（`postinstall`）仅校验并加固权限，**不会自动拉起服务，也不会修改 `/var/db/auth.db`**。
 

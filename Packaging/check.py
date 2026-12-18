@@ -33,7 +33,7 @@ def check_static():
     assert common['passwordExpiryWarningDays'] == [14, 7, 3] and common['kdcOverrides'] == []
     assert not common.keys() & security.keys()
     assert security['allowJITAdminElevation'] is False
-    assert security == dict(allowJITAdminElevation=False, adminGroups=[], blockedGroups=[], deniedNames=[], authDBRepairEnabled=False,
+    assert security == dict(allowJITAdminElevation=False, adminGroups=[], blockedGroups=[], deniedNames=[], authDBRepairEnabled=False, allowKeychainReset=False,
                             emergencyEscapeEnabled=False, emergencyEscapeAccounts=[])
     print('PASS: 通用与扩展 MDM 策略组、最小权限默认值')
     deployment = plistlib.loads((ROOT / 'Profiles/com.keybridge.pppc.example.mobileconfig').read_bytes())
@@ -89,7 +89,7 @@ def check_plans(temp):
     identities = ('--sign-app', 'Developer ID Application: Example (HX9QCZ9RCK)',
                   '--sign-pkg', 'Developer ID Installer: Example (HX9QCZ9RCK)')
     signed = run(build, '--dry-run', *identities, '--output', output)
-    assert signed.count('codesign --force') == 4 and signed.count('-R =identifier') == 4 and '--check-signature' in signed
+    assert signed.count('codesign --force') == 5 and signed.count('-R =identifier') == 5 and '--check-signature' in signed
     run(build, '--dry-run', '--unsigned', *identities, ok=False)
     run(build, '--dry-run', '--sign-app', ok=False)
     assert not output.exists()

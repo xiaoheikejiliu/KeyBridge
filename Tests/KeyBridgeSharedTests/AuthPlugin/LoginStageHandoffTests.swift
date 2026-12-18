@@ -268,14 +268,12 @@ final class LoginStageHandoffTests: XCTestCase {
     }
 
     private func makeController(snapshot: ConfigSnapshot, mocks: StageMocks, online: Bool = true,
-                                resetPolicy: KeychainResetPolicy = .deny, euid: uid_t = 0,
+                                adminConfigured: OSAllocatedUnfairLock<Bool> = .init(initialState: false), euid: uid_t = 0,
                                 routingCreations: OSAllocatedUnfairLock<Int>? = nil,
                                 promptTimeout: TimeInterval = LoginStageController.defaultOldPasswordPromptTimeout)
         -> (LoginStageController, AuditCollector) {
         let audit = AuditCollector()
         let jit = LoginJITBackend(runner: mocks, directory: mocks, effectiveUID: { euid }, lane: JITWriteLane())
-        let sync = LoginSyncBackend(verifier: mocks, updater: mocks, keychain: mocks,
-                                    fileVault: mocks, resetPolicy: resetPolicy)
         let controller = LoginStageController(
             loadSnapshot: { snapshot },
             makeRouting: {
@@ -290,9 +288,14 @@ final class LoginStageHandoffTests: XCTestCase {
             isLocalAdmin: { _ in false },
             localSnapshot: { JITLocalSnapshot(users: ["bob": 501], usedUIDs: [501], homes: ["/Users/bob"]) },
             jitBackend: jit,
-            makeSyncBackend: { _ in sync },
+            makeSyncBackend: { _, policy in
+                LoginSyncBackend(verifier: mocks, updater: mocks, keychain: mocks, fileVault: mocks, resetPolicy: policy)
+            },
             authorizeJIT: { JITWriteAuthorization.simulated(for: $0) },
-            resetPolicy: resetPolicy,
+            resetPolicy: { snapshot in
+                LoginStageController.effectiveResetPolicy(config: snapshot.config,
+                                                          adminConfigured: adminConfigured.withLock { $0 })
+            },
             effectiveUID: { euid },
             audit: audit,
             oldPasswordPromptTimeout: promptTimeout
@@ -353,6 +356,65 @@ final class LoginStageHandoffTests: XCTestCase {
     }
 
     /// 本地密码没改成功时不能动上下文：保持系统原样，按原来的 fail-open 处理。
+    /// 忘了旧密码：MDM 打开 allowKeychainReset 且保存了管理员凭据时，提示框提供「忘了旧密码」；
+    /// 选了它，特权阶段不带旧密码改本地密码（由管理员凭据重置），归档旧钥匙串并新建，再核对 FileVault。
+    func testForgottenOldPasswordResetsLocallyAndRebuildsKeychainWhenAdminIsSaved() async throws {
+        let newPassword = "NewDomainPass2"
+        let mocks = StageMocks()
+        mocks.configure { $0.drift = .drifted; $0.odGUID = UUID(); $0.adPassword = Array(newPassword.utf8) }
+        let (controller, audit) = makeController(snapshot: makeSnapshot(overrides: ["allowKeychainReset": true]),
+                                                 mocks: mocks, adminConfigured: .init(initialState: true))
+        let io = MockEngineIO()
+        io.setContextSecret(key: LoginEngineHintKey.environmentPassword, value: newPassword)
+        let prompt = MockPrompter { allowArchive in
+            XCTAssertTrue(allowArchive)
+            return .archiveAndRebuild
+        }
+
+        await controller.runLogin(io: io, prompt: prompt)
+        XCTAssertNotNil(io.hints[LoginEngineHintKey.stageIntent])
+        XCTAssertNil(io.hints[LoginEngineHintKey.oldCredential])
+
+        await controller.runApply(io: io)
+        XCTAssertEqual(mocks.stages, ["kerberos", "drift", "kerberos", "drift", "od", "keychain-archive", "filevault"])
+        XCTAssertEqual(mocks.odNewPassword, Array(newPassword.utf8))
+        XCTAssertEqual(io.contextSecret(key: LoginEngineHintKey.environmentPassword), Array(newPassword.utf8))
+        XCTAssertEqual(audit.recentEvents().last?.kind, .passwordSync)
+        XCTAssertEqual(audit.recentEvents().last?.outcome, .success)
+    }
+
+    /// 只开策略、没保存管理员，或者只保存了管理员、策略没开：都不提供「忘了旧密码」。
+    func testForgottenOldPasswordNeedsBothPolicyAndSavedAdmin() async {
+        for (policy, admin) in [(true, false), (false, true)] {
+            let mocks = StageMocks()
+            mocks.configure { $0.drift = .drifted }
+            let (controller, _) = makeController(snapshot: makeSnapshot(overrides: ["allowKeychainReset": policy]),
+                                                 mocks: mocks, adminConfigured: .init(initialState: admin))
+            let offered = OSAllocatedUnfairLock(initialState: [Bool]())
+            let prompt = MockPrompter { allowArchive in
+                offered.withLock { $0.append(allowArchive) }
+                return .cancelled
+            }
+            await controller.runLogin(io: MockEngineIO(), prompt: prompt)
+            XCTAssertEqual(offered.withLock { $0 }, [false], "policy=\(policy) admin=\(admin)")
+        }
+    }
+
+    /// 登录阶段之后管理员凭据被删掉：特权阶段按当时的状态重新判断，拒绝执行，不改任何东西。
+    func testForgottenOldPasswordIsRejectedInApplyWhenAdminWasRemovedMeanwhile() async {
+        let mocks = StageMocks()
+        mocks.configure { $0.drift = .drifted; $0.odGUID = UUID() }
+        let admin = OSAllocatedUnfairLock(initialState: true)
+        let (controller, audit) = makeController(snapshot: makeSnapshot(overrides: ["allowKeychainReset": true]),
+                                                 mocks: mocks, adminConfigured: admin)
+        let io = MockEngineIO()
+        await controller.runLogin(io: io, prompt: MockPrompter { _ in .archiveAndRebuild })
+        admin.withLock { $0 = false }
+        await controller.runApply(io: io)
+        XCTAssertFalse(mocks.stages.contains("od"))
+        XCTAssertEqual(audit.recentEvents().last?.errorCode, .policyRejected)
+    }
+
     /// 2026-12-18 虚拟机实测：旧密码输错后照样交给特权阶段，改本地密码失败，登录卡在提示框上且没有任何提示。
     /// 旧密码必须先在本机核对，错了就在提示框里重输，不能交出去。
     func testWrongOldPasswordIsAskedAgainBeforeHandoff() async throws {

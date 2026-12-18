@@ -86,7 +86,7 @@ run() {
 }
 
 run xcodegen generate --no-env --spec "$root/project.yml"
-for target in KeyBridgeAgent KeyBridgeDaemon KeyBridgeMigrator KeyBridgeAuthPlugin; do
+for target in KeyBridgeAgent KeyBridgeDaemon KeyBridgeMigrator KeyBridgeAdmin KeyBridgeAuthPlugin; do
     run /usr/bin/xcodebuild -project "$root/KeyBridge.xcodeproj" -scheme "$target" \
         -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$work/DerivedData" \
         'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
@@ -103,6 +103,7 @@ stage="$work/root"
 agent="$stage/Applications/KeyBridgeAgent.app"
 daemon="$stage/Library/PrivilegedHelperTools/com.keybridge.daemon"
 migrator="$stage/usr/local/bin/keybridge-migrate"
+admin_tool="$stage/usr/local/bin/keybridge-admin"
 plugin="$stage/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle"
 agent_plist="$stage/Library/LaunchAgents/com.keybridge.agent.plist"
 daemon_plist="$stage/Library/LaunchDaemons/com.keybridge.daemon.plist"
@@ -113,6 +114,7 @@ run /usr/bin/ditto --noqtn --noacl --norsrc "$products/KeyBridgeAuth.bundle" "$p
 run /bin/chmod -R go-w "$agent" "$plugin"
 run /usr/bin/install -m 0755 "$products/KeyBridgeDaemon" "$daemon"
 run /usr/bin/install -m 0755 "$products/KeyBridgeMigrator" "$migrator"
+run /usr/bin/install -m 0755 "$products/KeyBridgeAdmin" "$admin_tool"
 run /usr/bin/install -m 0644 "$root/Packaging/com.keybridge.agent.plist" "$agent_plist"
 run /usr/bin/install -m 0644 "$root/Packaging/com.keybridge.daemon.plist" "$daemon_plist"
 run /usr/bin/plutil -lint -- "$agent_plist" "$daemon_plist" "$root/Packaging/components.plist" "$root/Packaging/requirements.plist"
@@ -127,6 +129,7 @@ if [[ -n $sign_app ]]; then
     sign_code "$agent" com.keybridge.agent
     sign_code "$daemon" com.keybridge.daemon
     sign_code "$migrator" com.keybridge.migrator
+    sign_code "$admin_tool" com.keybridge.admin
     sign_code "$plugin" com.keybridge.authplugin
 fi
 

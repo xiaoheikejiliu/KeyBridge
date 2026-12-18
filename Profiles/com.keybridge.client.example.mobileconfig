@@ -50,6 +50,12 @@
         <!-- M10：默认禁止 AuthDB 自愈写入。仅在验证签名、本地登录和应急回退后，才由 MDM 强制开启。 -->
         <key>authDBRepairEnabled</key><false/>
 
+        <!-- M09：员工忘了旧密码时（常见于 IT 在 AD 里重置密码），是否在登录窗口的旧密码提示里提供
+             「忘了旧密码」。还要用 keybridge-admin 在每台 Mac 上保存一个有 SecureToken 的本机管理员，
+             两样都有才显示。选了它，本地密码由这个管理员重置成新的域密码，旧钥匙串改名留在原目录，
+             里面保存的密码和证书在本机不再可用。默认关闭，此时只能由 IT 处理。 -->
+        <key>allowKeychainReset</key><false/>
+
         <!-- M11：默认禁用管理员绕过。启用后仍须是已验证的本地管理员并精确命中短名（区分大小写）。
              不要添加共享账号、普通账号或通配符。安全模式本地回退独立于此开关。 -->
         <key>emergencyEscapeEnabled</key><false/>

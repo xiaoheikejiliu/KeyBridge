@@ -2,7 +2,7 @@
 health_dir='/Library/Application Support/KeyBridge'
 bundle_dirs=(/Applications/KeyBridgeAgent.app /Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle)
 executables=("${bundle_dirs[0]}/Contents/MacOS/KeyBridgeAgent" "${bundle_dirs[1]}/Contents/MacOS/KeyBridgeAuth"
-    /Library/PrivilegedHelperTools/com.keybridge.daemon /usr/local/bin/keybridge-migrate)
+    /Library/PrivilegedHelperTools/com.keybridge.daemon /usr/local/bin/keybridge-migrate /usr/local/bin/keybridge-admin)
 resources=("${bundle_dirs[0]}/Contents/Resources/AppIcon.icns" "${bundle_dirs[0]}/Contents/Resources/KeyBridgeLogo.png"
     "${bundle_dirs[1]}/Contents/Resources/KeyBridgeLogo.png")
 plists=(/Library/LaunchAgents/com.keybridge.agent.plist /Library/LaunchDaemons/com.keybridge.daemon.plist)

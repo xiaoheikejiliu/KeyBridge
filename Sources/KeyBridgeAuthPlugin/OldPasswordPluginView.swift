@@ -39,6 +39,7 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     static let contentWidth: CGFloat = 256
     static let message = "域密码已更新。请输入旧的 Mac 登录密码，用于同步钥匙串和磁盘解锁："
     static let retryMessage = "旧密码不对，请再输入一次旧的 Mac 登录密码："
+    static let archiveMessage = "将用新的域密码重置本机密码。旧钥匙串会被归档，里面保存的密码不能再用。按右侧箭头继续。"
     static let archiveTitle = "忘了旧密码：归档旧钥匙串并新建"
 
     /// 登录窗口把插件界面直接画在桌面图片上，默认的深色文字看不清（实验室录屏）；改用与登录窗口一致的白字加阴影。
@@ -104,6 +105,8 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
                                      target: self, action: #selector(toggleArchive))
                 if host == .loginWindow {
                     check.attributedTitle = Self.loginWindowText(Self.archiveTitle, font: check.font)
+                    // 登录窗口把视图画在壁纸上，浅色外观的复选框方框几乎看不见（虚拟机实测）。
+                    check.appearance = NSAppearance(named: .darkAqua)
                 }
                 check.frame = NSRect(x: 0, y: 4, width: width, height: 22)
                 check.autoresizingMask = [.width]
@@ -190,16 +193,21 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     }
 
     @MainActor
+    private func setMessage(_ text: String) {
+        guard let title = titleLabel else { return }
+        if host == .loginWindow {
+            title.attributedStringValue = Self.loginWindowText(text, font: title.font)
+        } else {
+            title.stringValue = text
+        }
+    }
+
+    @MainActor
     private func askAgain() {
         guard !resolved.withLock({ $0 }) else { return }
         oldPasswordPromptLog.notice("old-password prompt: wrong old password, asking again")
-        if let title = titleLabel {
-            if host == .loginWindow {
-                title.attributedStringValue = Self.loginWindowText(Self.retryMessage, font: title.font)
-            } else {
-                title.stringValue = Self.retryMessage
-            }
-        }
+        if archiveCheckbox?.state == .on { archiveCheckbox?.state = .off }
+        setMessage(Self.retryMessage)
         clearField()
         setEnabled(true)
         setButton(SFButtonTypeOK, enabled: true)
@@ -223,6 +231,7 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
         let archiving = archiveCheckbox?.state == .on
         secretField?.isEnabled = !archiving
         if archiving { clearField() }
+        setMessage(archiving ? Self.archiveMessage : Self.message)
     }
 
     @MainActor
