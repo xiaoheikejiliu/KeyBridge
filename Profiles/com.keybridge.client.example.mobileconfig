@@ -59,5 +59,16 @@
         -->
       </dict></dict></array>
     </dict></dict>
+  </dict>
+  <!-- 开了 FileVault 的 Mac 必须带上这一段：系统默认在开机解锁磁盘后直接进桌面，不经过登录窗口，
+       KeyBridge 拿不到新的域密码，也就不会同步。关掉后，员工解锁磁盘后还要在登录窗口再输一次密码。
+       已有统一的登录窗口描述文件时，把 DisableFDEAutoLogin 加到那份里即可，不要重复下发。 -->
+  <dict>
+    <key>PayloadType</key><string>com.apple.loginwindow</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>com.keybridge.example.loginwindow</string>
+    <key>PayloadUUID</key><string>07BDD3C8-AA01-4D15-A307-06CAD443FC20</string>
+    <key>PayloadDisplayName</key><string>开机解锁后仍经过登录窗口</string>
+    <key>DisableFDEAutoLogin</key><true/>
   </dict></array>
 </dict></plist>

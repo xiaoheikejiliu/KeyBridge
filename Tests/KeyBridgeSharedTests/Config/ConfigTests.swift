@@ -84,6 +84,19 @@ final class ConfigTests: XCTestCase {
         XCTAssertTrue(KeyBridgeConfig.parse(fields).issues.isEmpty)
     }
 
+    /// 开了 FileVault 时，开机解锁后默认直接进桌面，登录插件拿不到新密码。模板必须一并关掉这个自动登录。
+    func testExampleProfileKeepsLoginWindowAfterFileVaultUnlock() throws {
+        let moduleDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let url = moduleDir.appendingPathComponent("../../../Profiles/com.keybridge.client.example.mobileconfig").standardizedFileURL
+        let profile = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: nil) as? [String: Any])
+        let payloads = try XCTUnwrap(profile["PayloadContent"] as? [[String: Any]])
+        let loginWindow = try XCTUnwrap(payloads.first { $0["PayloadType"] as? String == "com.apple.loginwindow" })
+        let flag = try XCTUnwrap(loginWindow["DisableFDEAutoLogin"] as? NSNumber)
+        XCTAssertEqual(CFGetTypeID(flag), CFBooleanGetTypeID())
+        XCTAssertTrue(flag.boolValue)
+        XCTAssertEqual(Set(payloads.compactMap { $0["PayloadUUID"] as? String }).count, payloads.count)
+    }
+
     @MainActor func testReloadAppliesRemovalAndProvenanceWithoutDuplicateCallbacks() {
         let source = Reader()
         source.raw.values = ["allowManualSync": true]

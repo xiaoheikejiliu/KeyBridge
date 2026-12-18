@@ -83,6 +83,7 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         if engineActive {
             if hasContextIO && (mechanism == .apply || !handoffWritten) {
                 clearHintLocked(key: LoginEngineHintKey.oldCredential)
+                clearHintLocked(key: LoginEngineHintKey.newCredential)
                 clearHintLocked(key: LoginEngineHintKey.stageIntent)
             }
             engineActive = false
@@ -106,6 +107,7 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         engineLock.lock()
         if hasContextIO && engineActive && (mechanism == .apply || !handoffWritten) {
             clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.newCredential)
             clearHintLocked(key: LoginEngineHintKey.stageIntent)
         }
         engineActive = false
@@ -224,12 +226,33 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
         return status == errSecSuccess
     }
 
-    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool {
+    func writeContextSecret(key: String, secret: SecureBuffer) throws {
+        engineLock.lock()
+        defer { engineLock.unlock() }
+        guard hasContextIO, engineActive else { throw KeyBridgeXPCError.serviceUnavailable }
+        guard secret.withUnsafeBytes({ !$0.isEmpty && !$0.contains(0) }) else { throw KeyBridgeXPCError.serviceUnavailable }
+        // 沿用系统原来给这个键设的标志（登录窗口的 password 是可提取的）。
+        var flags = AuthorizationContextFlags(rawValue: 0)
+        var current: UnsafePointer<AuthorizationValue>?
+        if key.withCString({ callbacksStorage.pointee.GetContextValue(engine, $0, &flags, &current) }) != errSecSuccess {
+            flags = .extractable
+        }
+        let setter = callbacksStorage.pointee.SetContextValue
+        let status: OSStatus = secret.withUnsafeBytes { raw in
+            var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
+            return key.withCString { setter(engine, $0, flags, &value) }
+        }
+        guard status == errSecSuccess else { throw KeyBridgeXPCError.serviceUnavailable }
+    }
+
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, newSecret: SecureBuffer?,
+                               deadline: DispatchTime) -> Bool {
         engineLock.lock()
         defer { engineLock.unlock() }
         guard hasContextIO, engineActive, !resultCommitted else { return false }
         func failCommit() -> Bool {
             clearHintLocked(key: LoginEngineHintKey.oldCredential)
+            clearHintLocked(key: LoginEngineHintKey.newCredential)
             clearHintLocked(key: LoginEngineHintKey.stageIntent)
             handoffWritten = false
             return false
@@ -243,6 +266,14 @@ private final class NativeMechanismHandle: LoginEngineIO, @unchecked Sendable {
                 return LoginEngineHintKey.oldCredential.withCString { setter(engine, $0, &value) }
             }
             guard secretStatus == errSecSuccess else { return failCommit() }
+        }
+        if let newSecret {
+            guard newSecret.withUnsafeBytes({ !$0.isEmpty && !$0.contains(0) }) else { return failCommit() }
+            let newStatus: OSStatus = newSecret.withUnsafeBytes { raw in
+                var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))
+                return LoginEngineHintKey.newCredential.withCString { setter(engine, $0, &value) }
+            }
+            guard newStatus == errSecSuccess else { return failCommit() }
         }
         let intentStatus: OSStatus = intentData.withUnsafeBytes { raw in
             var value = AuthorizationValue(length: raw.count, data: UnsafeMutableRawPointer(mutating: raw.baseAddress))

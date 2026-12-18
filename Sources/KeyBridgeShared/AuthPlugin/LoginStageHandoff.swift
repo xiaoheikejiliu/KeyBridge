@@ -7,6 +7,9 @@ import OpenDirectory
 public enum LoginEngineHintKey {
     public static let stageIntent = "com.keybridge.auth.stage-intent"
     public static let oldCredential = "com.keybridge.auth.old-credential"
+    /// 登录阶段已向 AD 验证过的新密码。开了 FileVault 时，开机解锁后第一次登录，系统会在登录阶段之后把上下文里的
+    /// password 换成解锁磁盘用的密码（2026-12-17 虚拟机实测），特权阶段不能再从上下文取新密码。
+    public static let newCredential = "com.keybridge.auth.new-credential"
     public static let environmentUsername = "username"
     public static let environmentPassword = "password"
     /// SecurityAgent 写入的授权权限名。它据此决定插件界面由谁承载：system.login.console 交给登录窗口，其余是认证对话框。
@@ -40,27 +43,40 @@ public protocol LoginEngineIO: Sendable {
     func writeHintData(key: String, data: Data) throws
     func readHintSecret(key: String) throws -> SecureBuffer?
     func writeHintSecret(key: String, secret: SecureBuffer) throws
+    /// 只在特权阶段本地密码已改成新密码后调用，让后面的 builtin:authenticate 和钥匙串解锁用同一个密码。
+    func writeContextSecret(key: String, secret: SecureBuffer) throws
     @discardableResult func clearHint(key: String) -> Bool
     /// 在单一原子边界内写入全部交接 Hint 并提交 SetResult(.allow)；任一步骤或截止失败立即清零 Hint 并返回 false。
-    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, newSecret: SecureBuffer?,
+                               deadline: DispatchTime) -> Bool
     func setResult(_ result: LoginResult)
 }
 
 public extension LoginEngineIO {
-    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, deadline: DispatchTime) -> Bool {
+    func commitHandoffAndAllow(intentData: Data, oldSecret: SecureBuffer?, newSecret: SecureBuffer?,
+                               deadline: DispatchTime) -> Bool {
         guard DispatchTime.now() < deadline, !Task.isCancelled else { return false }
         do {
             if let oldSecret {
                 guard oldSecret.validSyncInput else { return false }
                 try writeHintSecret(key: LoginEngineHintKey.oldCredential, secret: oldSecret)
             }
+            if let newSecret {
+                guard newSecret.validSyncInput else {
+                    _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                    return false
+                }
+                try writeHintSecret(key: LoginEngineHintKey.newCredential, secret: newSecret)
+            }
             guard DispatchTime.now() < deadline, !Task.isCancelled else {
                 _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                _ = clearHint(key: LoginEngineHintKey.newCredential)
                 return false
             }
             try writeHintData(key: LoginEngineHintKey.stageIntent, data: intentData)
             guard DispatchTime.now() < deadline, !Task.isCancelled else {
                 _ = clearHint(key: LoginEngineHintKey.oldCredential)
+                _ = clearHint(key: LoginEngineHintKey.newCredential)
                 _ = clearHint(key: LoginEngineHintKey.stageIntent)
                 return false
             }
@@ -68,6 +84,7 @@ public extension LoginEngineIO {
             return true
         } catch {
             _ = clearHint(key: LoginEngineHintKey.oldCredential)
+            _ = clearHint(key: LoginEngineHintKey.newCredential)
             _ = clearHint(key: LoginEngineHintKey.stageIntent)
             return false
         }
@@ -84,8 +101,10 @@ public enum LoginOldPasswordChoice: Sendable {
 }
 
 public protocol LoginOldPasswordPrompting: Sendable {
-    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost,
-                deadline: DispatchTime) async -> LoginOldPasswordChoice
+    /// 用户每次按确定，先用 `isCorrect` 核对输入的旧密码（不消耗传入的缓冲）；返回 false 时必须在提示框里
+    /// 说明并让用户重输，不能返回 `.confirmed`。
+    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost, deadline: DispatchTime,
+                isCorrect: @escaping @Sendable (SecureBuffer) -> Bool) async -> LoginOldPasswordChoice
 }
 
 /// 仅记录最小操作提示（不包含口令，也不包含组成员或授权声明——特权 apply 必须独立向 AD 复验身份与组成员）。
@@ -286,6 +305,7 @@ public struct LoginStageController: Sendable {
         // 先清空陈旧私有键，防止上一次中断登录的上下文被误复用。
         _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
         _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+        _ = io.clearHint(key: LoginEngineHintKey.newCredential)
 
         var result: LoginResult = .allow
         var event = AuditEvent(kind: .offlineFallback, outcome: .degraded, errorCode: .internalFailure)
@@ -300,6 +320,7 @@ public struct LoginStageController: Sendable {
                 }
                 _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
                 _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+                _ = io.clearHint(key: LoginEngineHintKey.newCredential)
                 io.setResult(result)
             }
             audit.record(event)
@@ -355,7 +376,7 @@ public struct LoginStageController: Sendable {
                     return
                 }
                 if let pending = evaluation.handoff {
-                    if commitHandoff(pending, to: io, budget: commitBudget) {
+                    if commitHandoff(pending, newSecret: loaded, to: io, budget: commitBudget) {
                         handoffCommitted = true
                         result = evaluation.result
                         event = evaluation.event
@@ -377,6 +398,7 @@ public struct LoginStageController: Sendable {
         defer {
             buffers.invalidate()
             _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+            _ = io.clearHint(key: LoginEngineHintKey.newCredential)
             _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
             io.setResult(.allow)
             if let event { audit.record(event) }
@@ -418,8 +440,7 @@ public struct LoginStageController: Sendable {
         }
 
         // 在进入后台工作前由当前协程一次性取出输入并立即清空引擎 Hint，避免任何后台访问或残留。
-        guard let newSecret = try? io.readContextSecret(key: LoginEngineHintKey.environmentPassword),
-              newSecret.validSyncInput else {
+        guard let newSecret = Self.applyPassword(io: io), newSecret.validSyncInput else {
             event = AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .internalFailure)
             return
         }
@@ -448,6 +469,7 @@ public struct LoginStageController: Sendable {
 
         // 取出凭据后第一时间清除引擎内的旧口令与意图 Hint。
         _ = io.clearHint(key: LoginEngineHintKey.oldCredential)
+        _ = io.clearHint(key: LoginEngineHintKey.newCredential)
         _ = io.clearHint(key: LoginEngineHintKey.stageIntent)
 
         let capturedOldSecret = oldSecret
@@ -462,15 +484,36 @@ public struct LoginStageController: Sendable {
             buffers.invalidate()
             let kind: AuditEventKind = intent.action == .jitProvision ? .jitProvision : .passwordSync
             event = AuditEvent(kind: kind, outcome: .degraded, errorCode: .timedOut)
-        case let .completed(appliedEvent):
-            event = appliedEvent
+        case let .completed(applied):
+            event = applied.event
+            // 本地密码已经是新密码：把新密码写回上下文，否则开机解锁后首次登录时，后面的本地认证会拿系统换进来的旧密码去比。
+            if applied.localPasswordIsNew {
+                do { try io.writeContextSecret(key: LoginEngineHintKey.environmentPassword, secret: newSecret) } catch {
+                    KeyBridgeLog.logger(.sync).error("apply: 新密码未能写回登录上下文")
+                }
+            }
         }
     }
 
-    private func commitHandoff(_ pending: PendingHandoff, to io: any LoginEngineIO, budget: LoginBudget) -> Bool {
+    /// 优先用登录阶段交接过来的新密码（下面仍会亲自向 AD 复验），没有时才回落到上下文。两者不同时只记一条固定日志。
+    private static func applyPassword(io: any LoginEngineIO) -> SecureBuffer? {
+        let handed = try? io.readHintSecret(key: LoginEngineHintKey.newCredential)
+        _ = io.clearHint(key: LoginEngineHintKey.newCredential)
+        let context = try? io.readContextSecret(key: LoginEngineHintKey.environmentPassword)
+        guard let handed else { return context }
+        defer { context?.wipe() }
+        if let context, !handed.sameBytes(as: context) {
+            KeyBridgeLog.logger(.sync).notice("apply: 登录上下文里的密码已被系统替换（如开机解锁后首次登录），改用登录阶段已验证的新密码")
+        }
+        return handed
+    }
+
+    private func commitHandoff(_ pending: PendingHandoff, newSecret: SecureBuffer, to io: any LoginEngineIO,
+                               budget: LoginBudget) -> Bool {
         guard !budget.expired, !Task.isCancelled else { return false }
         guard let encoded = try? pending.intent.encode() else { return false }
-        return io.commitHandoffAndAllow(intentData: encoded, oldSecret: pending.oldSecret, deadline: budget.deadline)
+        return io.commitHandoffAndAllow(intentData: encoded, oldSecret: pending.oldSecret, newSecret: newSecret,
+                                        deadline: budget.deadline)
     }
 
     private func evaluateLogin(username: String, realm: String, secret: SecureBuffer,
@@ -575,8 +618,15 @@ public struct LoginStageController: Sendable {
         // 否则同一次求值里重试登录时，登录窗口的用户列表只剩这一个人。
         try? io.writeHintData(key: LoginEngineHintKey.suggestedUser, data: Data(username.utf8) + [0])
         let promptDeadline = DispatchTime.now() + oldPasswordPromptTimeout
+        // 旧密码先在本机核对：输错了照样交给特权阶段，改本地密码必然失败，登录会卡在提示框上（2026-12-18 实测）。
+        // 只有本机明确答「密码不对」才要求重输；查不到账号或出错时放行，由特权阶段处理。
+        let detector = driftDetector
+        let isCorrect: @Sendable (SecureBuffer) -> Bool = { candidate in
+            guard let copy = try? candidate.withUnsafeBytes(SecureBuffer.init(copying:)) else { return true }
+            return detector.detect(username: username, newPassword: copy) != .drifted
+        }
         let choice = await prompt.prompt(username: username, allowArchive: canArchive, host: host,
-                                         deadline: promptDeadline)
+                                         deadline: promptDeadline, isCorrect: isCorrect)
         _ = io.clearHint(key: LoginEngineHintKey.suggestedUser)
         guard DispatchTime.now() < promptDeadline, !Task.isCancelled else {
             if case let .confirmed(oldBuffer) = choice { oldBuffer.wipe() }
@@ -611,10 +661,16 @@ public struct LoginStageController: Sendable {
         }
     }
 
+    private struct ApplyResult: Sendable {
+        let event: AuditEvent
+        /// 本地 OpenDirectory 密码此刻已等于新密码（刚改成功，或本来就一致）。
+        var localPasswordIsNew = false
+    }
+
     private func executeApply(intent: LoginStageIntent, realm: String, snapshot: ConfigSnapshot,
                               newSecret: SecureBuffer, oldSecret: SecureBuffer?,
                               window: LoginWriteWindow, buffers: LoginSessionBuffers,
-                              remaining: TimeInterval) async -> AuditEvent {
+                              remaining: TimeInterval) async -> ApplyResult {
         let kind: AuditEventKind = intent.action == .jitProvision ? .jitProvision : .passwordSync
         // 特权阶段绝不轻信非特权 SecurityAgent 传入的认证断言，必须在 root 进程内亲自向受管 AD 复验 Kerberos。
         do {
@@ -626,23 +682,23 @@ public struct LoginStageController: Sendable {
             defer { buffers.release(verifyCopy) }
             try await client.acquireTGT(principal: principal, password: verifyCopy)
         } catch KerberosError.timedOut, is CancellationError {
-            return AuditEvent(kind: kind, outcome: .degraded, errorCode: .timedOut)
+            return .init(event: AuditEvent(kind: kind, outcome: .degraded, errorCode: .timedOut))
         } catch KerberosError.kdcUnreachable {
-            return AuditEvent(kind: kind, outcome: .degraded, errorCode: .networkUnavailable)
+            return .init(event: AuditEvent(kind: kind, outcome: .degraded, errorCode: .networkUnavailable))
         } catch {
-            return AuditEvent(kind: kind, outcome: .blocked, errorCode: .authenticationFailed)
+            return .init(event: AuditEvent(kind: kind, outcome: .blocked, errorCode: .authenticationFailed))
         }
 
         switch intent.action {
         case .jitProvision:
-            return await applyJIT(username: intent.username, snapshot: snapshot,
-                                  newSecret: newSecret, window: window, buffers: buffers)
+            return .init(event: await applyJIT(username: intent.username, snapshot: snapshot,
+                                               newSecret: newSecret, window: window, buffers: buffers))
         case .syncReencrypt:
             return await applySync(username: intent.username, archive: false,
                                    newSecret: newSecret, oldSecret: oldSecret, window: window, buffers: buffers)
         case .syncArchive:
             guard resetPolicy == .allowArchiveAndRebuild else {
-                return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .policyRejected)
+                return .init(event: AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .policyRejected))
             }
             return await applySync(username: intent.username, archive: true,
                                    newSecret: newSecret, oldSecret: nil, window: window, buffers: buffers)
@@ -693,7 +749,7 @@ public struct LoginStageController: Sendable {
     }
 
     private func applySync(username: String, archive: Bool, newSecret: SecureBuffer, oldSecret: SecureBuffer?,
-                           window: LoginWriteWindow, buffers: LoginSessionBuffers) async -> AuditEvent {
+                           window: LoginWriteWindow, buffers: LoginSessionBuffers) async -> ApplyResult {
         do {
             try window.check()
             let nextCopy = try buffers.copy(newSecret)
@@ -705,17 +761,19 @@ public struct LoginStageController: Sendable {
             let outcome = await coordinator.synchronize(username: username, newPassword: nextCopy,
                                                         oldPassword: oldCopy, forgottenKeychainPassword: archive)
             if outcome.odStatus == .inSync {
-                return AuditEvent(kind: .authentication, outcome: .success)
+                return .init(event: AuditEvent(kind: .authentication, outcome: .success), localPasswordIsNew: true)
             }
+            let localIsNew = outcome.odStatus == .updated
             let vaultOK = [.disabled, .membershipVerified, .refreshedAndVerified].contains(outcome.fileVaultStatus)
-            if outcome.odStatus == .updated && outcome.keychainStatus == (archive ? .archivedAndRebuilt : .reencrypted) && vaultOK {
-                return AuditEvent(kind: .passwordSync, outcome: .success)
+            if localIsNew && outcome.keychainStatus == (archive ? .archivedAndRebuilt : .reencrypted) && vaultOK {
+                return .init(event: AuditEvent(kind: .passwordSync, outcome: .success), localPasswordIsNew: true)
             }
-            return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed)
+            return .init(event: AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed),
+                         localPasswordIsNew: localIsNew)
         } catch KerberosError.timedOut, is CancellationError {
-            return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .timedOut)
+            return .init(event: AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .timedOut))
         } catch {
-            return AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed)
+            return .init(event: AuditEvent(kind: .passwordSync, outcome: .degraded, errorCode: .syncFailed))
         }
     }
 
@@ -738,6 +796,13 @@ public struct LoginStageController: Sendable {
         case .offline, .dnsUnavailable, .kdcUnreachable: .networkUnavailable
         case .bootStateUnknown, .invalidIdentity: .internalFailure
         }
+    }
+}
+
+extension SecureBuffer {
+    /// 只用于判断两份口令是否一致并记一条固定日志；不输出任何内容。
+    func sameBytes(as other: SecureBuffer) -> Bool {
+        withUnsafeBytes { a in other.withUnsafeBytes { b in a.count == b.count && zip(a, b).allSatisfy { $0 == $1 } } }
     }
 }
 

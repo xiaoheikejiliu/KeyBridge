@@ -30,6 +30,20 @@ private final class MockEngineIO: LoginEngineIO, @unchecked Sendable {
         lock.withLock { $0.hints[key] = bytes }
     }
 
+    /// 模拟系统在登录阶段和特权阶段之间改写上下文里的密码。
+    func setContextSecret(key: String, value: String) {
+        lock.withLock { $0.contextSecrets[key] = Array(value.utf8) }
+    }
+
+    func contextSecret(key: String) -> [UInt8]? {
+        lock.withLock { $0.contextSecrets[key] }
+    }
+
+    func writeContextSecret(key: String, secret: SecureBuffer) throws {
+        let copy = secret.withUnsafeBytes { Array($0) }
+        lock.withLock { $0.contextSecrets[key] = copy }
+    }
+
     func readContextString(key: String) -> String? {
         lock.withLock { $0.contextStrings[key] }
     }
@@ -83,12 +97,34 @@ private struct MockPrompter: LoginOldPasswordPrompting {
         self.makeChoice = makeChoice
     }
 
-    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost,
-                deadline: DispatchTime) async -> LoginOldPasswordChoice {
+    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost, deadline: DispatchTime,
+                isCorrect: @escaping @Sendable (SecureBuffer) -> Bool) async -> LoginOldPasswordChoice {
         onPrompt(username, host)
         // 模拟用户在提示框里花的时间。
         if delay > .zero { try? await Task.sleep(for: delay) }
         return makeChoice(allowArchive)
+    }
+}
+
+/// 像真实提示框一样：每次按确定都先问 isCorrect，答错就原地重输，直到答对才交出旧密码。
+private final class RetryingPrompter: LoginOldPasswordPrompting, @unchecked Sendable {
+    private let attempts: [String]
+    private let lock = OSAllocatedUnfairLock(initialState: [Bool]())
+    var checks: [Bool] { lock.withLock { $0 } }
+
+    init(attempts: [String]) { self.attempts = attempts }
+
+    func prompt(username: String, allowArchive: Bool, host: LoginPromptHost, deadline: DispatchTime,
+                isCorrect: @escaping @Sendable (SecureBuffer) -> Bool) async -> LoginOldPasswordChoice {
+        for attempt in attempts {
+            var bytes = Array(attempt.utf8)
+            guard let buffer = try? SecureBuffer(consuming: &bytes) else { return .failed }
+            let accepted = isCorrect(buffer)
+            lock.withLock { $0.append(accepted) }
+            if accepted { return .confirmed(buffer) }
+            buffer.wipe()
+        }
+        return .cancelled
     }
 }
 
@@ -106,17 +142,26 @@ private final class StageMocks: KerberosClient, LDAPClient, LocalPasswordVerifie
         var stages: [String] = []
         var createdPlan: JITAccountPlan?
         var verifiedGUID: UUID?
+        /// 设置后，KDC 只认这个密码。
+        var adPassword: [UInt8]?
+        var odNewPassword: [UInt8]?
+        var odFails = false
+        /// 设置后，本机只认这个密码（其他一律算 drifted）。
+        var localPassword: [UInt8]?
     }
 
     func configure(_ mutate: @Sendable (inout State) -> Void) { state.withLock(mutate) }
     var stages: [String] { state.withLock { $0.stages } }
     var createdPlan: JITAccountPlan? { state.withLock { $0.createdPlan } }
     var verifiedGUID: UUID? { state.withLock { $0.verifiedGUID } }
+    var odNewPassword: [UInt8]? { state.withLock { $0.odNewPassword } }
 
     func acquireTGT(principal: String, password: SecureBuffer) async throws {
         defer { password.wipe() }
+        let given = password.withUnsafeBytes { Array($0) }
         let (err, delay) = state.withLock { s -> (Error?, Int) in
             s.stages.append("kerberos")
+            if let expected = s.adPassword, expected != given { return (KerberosError.incorrectPassword, 0) }
             return (s.kerberosError, s.kerberosDelayMs)
         }
         if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
@@ -132,13 +177,25 @@ private final class StageMocks: KerberosClient, LDAPClient, LocalPasswordVerifie
 
     func verify(username: String, password: SecureBuffer) throws -> PasswordDrift {
         defer { password.wipe() }
-        return state.withLock { $0.stages.append("drift"); return $0.drift }
+        let given = password.withUnsafeBytes { Array($0) }
+        return state.withLock { s in
+            s.stages.append("drift")
+            if let local = s.localPassword { return given == local ? .inSync : .drifted }
+            return s.drift
+        }
     }
 
     func update(username: String, oldPassword: SecureBuffer?, newPassword: SecureBuffer,
                 window: LoginWriteWindow) async throws(LocalUpdateError) -> UUID? {
         defer { oldPassword?.wipe(); newPassword.wipe() }
-        return state.withLock { $0.stages.append("od"); return $0.odGUID }
+        let given = newPassword.withUnsafeBytes { Array($0) }
+        let fails = state.withLock { s -> Bool in
+            s.stages.append("od")
+            if !s.odFails { s.odNewPassword = given }
+            return s.odFails
+        }
+        if fails { throw .rejected }
+        return state.withLock { $0.odGUID }
     }
 
     func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
@@ -268,6 +325,77 @@ final class LoginStageHandoffTests: XCTestCase {
         XCTAssertEqual(mocks.verifiedGUID, expectedGUID)
         XCTAssertEqual(audit.recentEvents().last?.kind, .passwordSync)
         XCTAssertEqual(audit.recentEvents().last?.outcome, .success)
+    }
+
+    /// 开了 FileVault、开机解锁后第一次登录：系统在登录阶段之后把上下文里的密码换成了解锁磁盘用的旧密码（2026-12-17 虚拟机实测）。
+    /// 特权阶段要用登录阶段已向 AD 验证过的新密码，同步成功后再把新密码写回上下文，后面的本地认证和钥匙串解锁才对得上。
+    func testApplyUsesLoginVerifiedPasswordWhenSystemSwapsContextPassword() async throws {
+        let newPassword = "NewDomainPass!123", oldPassword = "OldLocalPass!1"
+        let mocks = StageMocks()
+        mocks.configure { $0.drift = .drifted; $0.odGUID = UUID(); $0.adPassword = Array(newPassword.utf8) }
+        let (controller, audit) = makeController(snapshot: makeSnapshot(), mocks: mocks)
+        let io = MockEngineIO(password: newPassword)
+        let prompt = MockPrompter { _ in
+            var bytes = Array(oldPassword.utf8)
+            return .confirmed(try! SecureBuffer(consuming: &bytes))
+        }
+
+        await controller.runLogin(io: io, prompt: prompt)
+        io.setContextSecret(key: LoginEngineHintKey.environmentPassword, value: oldPassword)
+        await controller.runApply(io: io)
+
+        XCTAssertEqual(mocks.stages, ["kerberos", "drift", "kerberos", "drift", "od", "keychain-reencrypt", "filevault"])
+        XCTAssertEqual(mocks.odNewPassword, Array(newPassword.utf8))
+        XCTAssertEqual(io.contextSecret(key: LoginEngineHintKey.environmentPassword), Array(newPassword.utf8))
+        XCTAssertTrue(io.hints.isEmpty, "新密码交接 Hint 用完必须清掉")
+        XCTAssertEqual(audit.recentEvents().last?.kind, .passwordSync)
+        XCTAssertEqual(audit.recentEvents().last?.outcome, .success)
+    }
+
+    /// 本地密码没改成功时不能动上下文：保持系统原样，按原来的 fail-open 处理。
+    /// 2026-12-18 虚拟机实测：旧密码输错后照样交给特权阶段，改本地密码失败，登录卡在提示框上且没有任何提示。
+    /// 旧密码必须先在本机核对，错了就在提示框里重输，不能交出去。
+    func testWrongOldPasswordIsAskedAgainBeforeHandoff() async throws {
+        let oldPassword = "OldLocalPass1"
+        let newPassword = "NewDomainPass2"
+        let mocks = StageMocks()
+        mocks.configure {
+            $0.localPassword = Array(oldPassword.utf8)
+            $0.adPassword = Array(newPassword.utf8)
+            $0.odGUID = UUID()
+        }
+        let (controller, audit) = makeController(snapshot: makeSnapshot(), mocks: mocks)
+        let io = MockEngineIO()
+        io.setContextSecret(key: LoginEngineHintKey.environmentPassword, value: newPassword)
+        let prompt = RetryingPrompter(attempts: ["WrongGuess9", oldPassword])
+
+        await controller.runLogin(io: io, prompt: prompt)
+        XCTAssertEqual(prompt.checks, [false, true])
+        XCTAssertEqual(io.hints[LoginEngineHintKey.oldCredential], Array(oldPassword.utf8))
+
+        await controller.runApply(io: io)
+        XCTAssertEqual(mocks.odNewPassword, Array(newPassword.utf8))
+        XCTAssertEqual(audit.recentEvents().last?.kind, .passwordSync)
+        XCTAssertEqual(audit.recentEvents().last?.outcome, .success)
+    }
+
+    func testFailedLocalUpdateLeavesContextPasswordAlone() async throws {
+        let newPassword = "NewDomainPass!123", oldPassword = "OldLocalPass!1"
+        let mocks = StageMocks()
+        mocks.configure { $0.drift = .drifted; $0.odFails = true; $0.adPassword = Array(newPassword.utf8) }
+        let (controller, _) = makeController(snapshot: makeSnapshot(), mocks: mocks)
+        let io = MockEngineIO(password: newPassword)
+        let prompt = MockPrompter { _ in
+            var bytes = Array(oldPassword.utf8)
+            return .confirmed(try! SecureBuffer(consuming: &bytes))
+        }
+
+        await controller.runLogin(io: io, prompt: prompt)
+        io.setContextSecret(key: LoginEngineHintKey.environmentPassword, value: oldPassword)
+        await controller.runApply(io: io)
+
+        XCTAssertEqual(io.contextSecret(key: LoginEngineHintKey.environmentPassword), Array(oldPassword.utf8))
+        XCTAssertTrue(io.hints.isEmpty)
     }
 
     func testOldPasswordPromptHasItsOwnTimeLimitOutsideTheNetworkBudget() async throws {
