@@ -43,6 +43,12 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
     static let archiveTitle = "忘了旧密码：归档旧钥匙串并新建"
 
     /// 登录窗口把插件界面直接画在桌面图片上，默认的深色文字看不清（实验室录屏）；改用与登录窗口一致的白字加阴影。
+    private static func checkboxImage(_ symbol: String, colors: [NSColor]) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(paletteColors: colors))
+        return NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
     private static func loginWindowText(_ text: String, font: NSFont?) -> NSAttributedString {
         let shadow = NSShadow()
         shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
@@ -106,9 +112,16 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
                 check.frame = NSRect(x: 0, y: 4, width: width, height: 22)
                 if host == .loginWindow {
                     check.attributedTitle = Self.loginWindowText(Self.archiveTitle, font: check.font)
-                    // 登录窗口把视图直接画在壁纸上，未勾选的方框在浅色或花哨的壁纸上几乎看不见（虚拟机实测两轮）：
-                    // 用深色外观，并在整行下面垫一块半透明深色底。
+                    // 登录窗口把视图直接画在壁纸上，系统画的未勾选方框几乎看不见；深色外观加深色底后仍很淡
+                    // （虚拟机实测三轮）。改用白色描边的方框图标，并在整行下面垫一块半透明深色底。
                     check.appearance = NSAppearance(named: .darkAqua)
+                    if let off = Self.checkboxImage("square", colors: [.white]),
+                       let on = Self.checkboxImage("checkmark.square.fill", colors: [.white, .systemBlue]) {
+                        check.image = off
+                        check.alternateImage = on
+                        check.imagePosition = .imageLeading
+                        check.imageHugsTitle = true
+                    }
                     let backing = NSView(frame: NSRect(x: 0, y: 1, width: width, height: 28))
                     backing.wantsLayer = true
                     backing.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
