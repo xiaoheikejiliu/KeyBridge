@@ -9,6 +9,24 @@ struct DirectoryEntry {
     let uid: UInt32?
     let guid: UUID?
     let dependent: Bool
+    var displayNames: [String] = []
+
+    static func tokenLabel(_ all: [Self], id: Identity, observed: [String]?) -> String? {
+        guard let observed, observed.count == 1, let name = observed.first,
+              !name.isEmpty, name.utf8.count <= 255,
+              name == name.trimmingCharacters(in: .whitespacesAndNewlines),
+              name.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil,
+              !name.hasSuffix(".") else { return nil }
+        let matches = all.filter { entry in
+            (entry.names + entry.displayNames).contains {
+                $0.compare(name, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
+            }
+        }
+        guard matches.count == 1, let entry = matches.first, entry.uid == id.uid, entry.guid == id.guid,
+              entry.names.first == id.user, entry.displayNames.count == 1,
+              entry.displayNames[0].utf8.elementsEqual(name.utf8) else { return nil }
+        return name
+    }
 
     static func validate(_ all: [Self], _ id: Identity) throws -> Bool {
         let aliases = Set(id.names.map { $0.lowercased() })
@@ -50,7 +68,8 @@ struct SystemProbe: MigrationProbe {
 
     func inventory() throws -> [DirectoryEntry] {
         let keys = [kODAttributeTypeRecordName, kODAttributeTypeUniqueID, kODAttributeTypeGUID,
-                    Attribute.node.rawValue, Attribute.original.rawValue, Attribute.authority.rawValue]
+                    Attribute.node.rawValue, Attribute.original.rawValue, Attribute.authority.rawValue,
+                    kODAttributeTypeFullName]
         return try records(kODRecordTypeUsers, keys: keys).map { record in
             let details = try record.recordDetails(forAttributes: keys)
             func values(_ key: String) throws -> [String] {
@@ -66,7 +85,8 @@ struct SystemProbe: MigrationProbe {
                 $0.contains(";LocalCachedUser;") || ($0.contains(";Kerberosv5;") && !$0.contains("@LKDC:SHA1."))
             }
             return DirectoryEntry(names: names, uid: uid.first.flatMap(UInt32.init),
-                                  guid: guid.first.flatMap(UUID.init(uuidString:)), dependent: dependent)
+                                  guid: guid.first.flatMap(UUID.init(uuidString:)), dependent: dependent,
+                                  displayNames: try values(keys[6]))
         }
     }
 
@@ -120,17 +140,23 @@ struct SystemProbe: MigrationProbe {
 
     func snapshot(_ user: String) throws -> UserRecordSnapshot {
         guard Identity.valid(user) else { throw Block.invalidRecord }
-        let record = try Record(runner.checked(.user(user)).stdout)
-        let id = try record.identity(user)
+        let input = try Record(runner.checked(.user(user)).stdout)
+        let id = try input.identity(user)
+        let record = try input.checkedRepresentation(for: id) { keys in
+            let node = try ODNode(session: ODSession.default(), name: "/Local/Default")
+            let local = try node.record(withRecordType: kODRecordTypeUsers, name: user, attributes: keys)
+            guard local.recordName == user else { throw Block.drift }
+            return try local.recordDetails(forAttributes: keys)
+        }
         let fields = try record.projection()
-        let others = try DirectoryEntry.validate(inventory(), id)
+        let entries = try inventory()
+        let others = try DirectoryEntry.validate(entries, id)
+        let tokenLabel = try DirectoryEntry.tokenLabel(entries, id: id, observed: record.list("RealName"))
         guard try runner.checked(.uid(user)).text == String(id.uid),
               let gid = try UInt32(record.one("PrimaryGroupID")), try runner.checked(.gid(user)).text == String(gid) else {
             throw Block.ambiguous
         }
-        guard let digest = try record.shadow() ?? Record(runner.checked(.shadow(user)).stdout).shadow() else {
-            throw Block.shadowHash
-        }
+        let digest = try record.requiredShadow(for: user, runner: runner)
         let admin = try Record(runner.checked(.admin).stdout)
         guard try admin.one("PrimaryGroupID") == "80", try admin.list("RecordName")?.first == "admin" else { throw Block.admin }
         let membership = try runner.checked(.membership(id.uid)).text
@@ -138,7 +164,7 @@ struct SystemProbe: MigrationProbe {
         var console: uid_t = 0
         guard SCDynamicStoreCopyConsoleUser(nil, &console, nil) != nil else { throw Block.guiSession }
         let evidence = try Evidence(groups: groups(gid, admin: admin, fields: fields), home: home(id), shadowDigest: digest,
-                                    token: SecurityInspector.token(runner.read(.token(user)), user: user),
+                                    token: SecurityInspector.token(runner.read(.token(user)), user: user, displayName: tokenLabel),
                                     volume: SecurityInspector.volume(runner, id: id),
                                     effectiveAdmin: membership == "user is a member of the group",
                                     gui: SecurityInspector.session(runner.read(.gui(id.uid)), uid: id.uid, console: console),

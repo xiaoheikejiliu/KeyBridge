@@ -1,5 +1,29 @@
 import Foundation
 
+struct DetachStatus: Encodable {
+    enum Stage: String, Encodable {
+        case beforeSnapshot, launchRequested, launchFailed, exit, signal, timeout, outputLimit, verificationOnly
+    }
+
+    let stage: Stage
+    let code: Int32?
+
+    init(stage: Stage, code: Int32? = nil) {
+        self.stage = stage
+        self.code = code
+    }
+
+    init(_ status: CommandResult.Status) {
+        switch status {
+        case .exit(let code): self.init(stage: .exit, code: code)
+        case .signal(let signal): self.init(stage: .signal, code: signal)
+        case .launchFailed: self.init(stage: .launchFailed)
+        case .timeout: self.init(stage: .timeout)
+        case .outputLimit: self.init(stage: .outputLimit)
+        }
+    }
+}
+
 struct MigrationReport: Encodable {
     let schemaVersion = 1
     var operationID = UUID()
@@ -14,10 +38,13 @@ struct MigrationReport: Encodable {
     var blockers: [Block] = []
     var rollback = "notStarted"
     var verified: [String] = []
+    var detach: DetachStatus?
+    var recovery: String?
     let prerequisites = ["qualifiedBuild", "hostApproval", "maintenanceWindow", "homeAudit", "emergencyAdmin", "recoveryIfEncrypted"]
     let manualChecks = ["offlineLogin", "loginKeychain", "homeAccess", "emergencyAdmin", "coldUnlockIfEncrypted", "directoryComputerObject"]
 
-    mutating func finish(_ result: Phase) {
+    mutating func finish(_ result: Phase, detach: DetachStatus? = nil) {
+        self.detach = detach
         phase = result
         switch result {
         case .machineVerified:
@@ -35,6 +62,7 @@ struct MigrationReport: Encodable {
             rollback = "notConfirmed"
             exitCode = 14
             reason = "manualIntervention"
+            recovery = "停止写入，保留独立管理员会话、操作编号及原检查点。先查绑定和域侧对象，按 docs/TUTORIAL.md 第 7.2 节恢复。退域意图落盘后，--resume 只复验，不重试退域或回滚。"
         }
     }
 
@@ -50,6 +78,10 @@ struct MigrationReport: Encodable {
         if let reason { lines.append("原因: " + reason) }
         if !blockers.isEmpty { lines.append("阻断: " + blockers.map(\.rawValue).joined(separator: ", ")) }
         if !dryRun { lines.append("operationID=\(operationID) rollback=\(rollback)") }
+        if let detach {
+            lines.append("dsconfigad stage=\(detach.stage.rawValue)" + (detach.code.map { " code=\($0)" } ?? ""))
+        }
+        if let recovery { lines.append(recovery) }
         if !steps.isEmpty {
             lines.append("计划: " + steps.joined(separator: " → "))
             lines.append("前置要求: " + prerequisites.joined(separator: ", "))
@@ -67,6 +99,10 @@ public enum MigrationCLI {
     KeyBridgeMigrator plan --user SHORTNAME [--preserve-effective-admin] [--json]
     KeyBridgeMigrator run --user SHORTNAME [--preserve-effective-admin] [--execute] [--json]
     KeyBridgeMigrator run --resume UUID --execute [--json]
+    scan 退出 0 仅表示扫描完成。请检查 blockers 和 reason，存在阻断或证据不全时不得执行迁移。
+    shadowUnavailable 表示字段不可见或缺失，shadowMalformed 表示结构校验失败。
+    shadowTextRecord 表示完整记录返回文本，shadowTextFallback 表示单字段补查返回文本。
+    shadowReadFailed 表示读取失败，shadowInvalidReply 表示返回格式无法解析。
     退出码: 0 成功/只读预览，2 参数，10 前置阻断，11 授权拒绝，12 读取/锁/备份失败，13 已回滚，14 人工介入
     """
 
@@ -103,9 +139,12 @@ public enum MigrationCLI {
             if let id = request.resume, let open {
                 report.operationID = id
                 let transaction = try open(id, nil)
-                do { report.finish(try MigrationExecutor(transaction: transaction).resume()) }
+                do {
+                    let result = try MigrationExecutor(transaction: transaction).resume()
+                    report.finish(result, detach: transaction.detach)
+                }
                 catch MigrationFailure.authorization { throw MigrationFailure.authorization }
-                catch { report.finish(.manualIntervention) }
+                catch { report.finish(.manualIntervention, detach: transaction.detach) }
                 return report
             }
             let binding = try probe.binding()
@@ -136,11 +175,18 @@ public enum MigrationCLI {
                 report.steps = plan.steps.map(\.label) + ["unbind"]
                 if let open {
                     let transaction = try open(report.operationID, plan)
-                    report.finish(try MigrationExecutor(transaction: transaction).run(plan))
+                    let result = try MigrationExecutor(transaction: transaction).run(plan)
+                    report.finish(result, detach: transaction.detach)
                 }
             }
         } catch let reason as Block {
-            report.exitCode = 10
+            switch reason {
+            case .shadowReadFailed, .shadowInvalidReply:
+                report.exitCode = 12
+                report.reason = "readOrStorageFailure"
+            default:
+                report.exitCode = 10
+            }
             report.blockers.append(reason)
         } catch MigrationFailure.authorization {
             report.exitCode = 11

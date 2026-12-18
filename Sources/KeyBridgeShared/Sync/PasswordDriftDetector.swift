@@ -34,6 +34,8 @@ struct SyncAccount {
     let gid: gid_t
     let home: String
     let guid: UUID?
+    /// 全名（RealName）。`sysadminctl -secureTokenStatus` 按全名报告用户；多值、空值或含换行时为 nil。
+    var fullName: String? = nil
 
     static func lookup(_ username: String) throws -> SyncAccount? {
         try lookup(username, requireCallerMatch: true)
@@ -45,7 +47,7 @@ struct SyncAccount {
         let keys = [kODAttributeTypeMetaNodeLocation, kODAttributeTypeOriginalNodeName,
                     kODAttributeTypeAuthenticationAuthority, kODAttributeTypeUniqueID,
                     kODAttributeTypePrimaryGroupID, kODAttributeTypeUserShell,
-                    kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID] as CFArray
+                    kODAttributeTypeNFSHomeDirectory, kODAttributeTypeGUID, kODAttributeTypeFullName] as CFArray
         guard let session = ODSessionCreate(nil, nil, nil)?.takeRetainedValue(),
               let node = ODNodeCreateWithName(nil, session, path as CFString, nil)?.takeRetainedValue(),
               ODNodeGetName(node)?.takeUnretainedValue() as String? == path else {
@@ -64,13 +66,19 @@ struct SyncAccount {
               let gid = gid_t(gids[0]), String(gid) == gids[0], gid > 0, gid <= Int32.max else {
             throw KeyBridgeXPCError.accountNotAllowed
         }
-        // 只读漂移验证可能运行在 _securityagent（UID 92）；写路径始终保持调用者 UID 一致性校验。
+        // 只读漂移验证可能运行在 _securityagent（UID 92），读不到认证权威；写路径始终保持调用者 UID 一致性与完整校验。
         let caller = requireCallerMatch ? geteuid() : 0
         let uid = try LocalAccountPolicy.authorize(username: username, recordName: name as String,
-                                                   attributes: details, callerUID: caller)
+                                                   attributes: details, callerUID: caller,
+                                                   authorityHiddenFromCaller: !requireCallerMatch && geteuid() != 0)
         let ids = details[kODAttributeTypeGUID] as? [String]
+        let names = details[kODAttributeTypeFullName] as? [String]
+        let fullName = names?.count == 1 ? names?.first.flatMap { name in
+            name.isEmpty || name.contains(where: \.isNewline) ? nil : name
+        } : nil
         return SyncAccount(record: record, uid: uid, gid: gid, home: home,
-                           guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil)
+                           guid: ids?.count == 1 ? ids?.first.flatMap(UUID.init(uuidString:)) : nil,
+                           fullName: fullName)
     }
 }
 

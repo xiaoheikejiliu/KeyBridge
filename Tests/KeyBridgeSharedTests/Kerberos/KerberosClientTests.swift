@@ -136,4 +136,20 @@ final class KerberosClientTests: XCTestCase {
         XCTAssertEqual(KerberosError.mapped(major: 11 << 16, minor: 0), .ticketExpired)
         XCTAssertEqual(KerberosError.mapped(major: 13 << 16, minor: -17), .gss(major: 13 << 16, minor: -17))
     }
+
+    /// 实测 Samba/AD：改密时旧口令错在预认证就失败（PREAUTH_FAILED）；新口令不合策略时 kpasswd 结果码非 0，
+    /// Heimdal 报 BAD_INTEGRITY。只有改密路径据此区分，取票路径里 BAD_INTEGRITY 仍是口令错误。
+    func testChangePathSeparatesPolicyRejectionFromWrongOldPassword() throws {
+        func detail(_ minor: Int32) throws -> CFError {
+            let info = ["kGSSMinorErrorCode": NSNumber(value: UInt32(bitPattern: minor))] as CFDictionary
+            return try XCTUnwrap(CFErrorCreate(nil, "org.h5l.GSS" as CFString, 13 << 16, info))
+        }
+        XCTAssertEqual(KerberosError.from(major: 13 << 16, detail: try detail(-1765328353), changingPassword: true),
+                       .passwordChangeRejected)
+        XCTAssertEqual(KerberosError.from(major: 13 << 16, detail: try detail(-1765328360), changingPassword: true),
+                       .incorrectPassword)
+        XCTAssertEqual(KerberosError.from(major: 13 << 16, detail: try detail(-1765328353)), .incorrectPassword)
+        XCTAssertEqual(KerberosError.from(major: 13 << 16, detail: try detail(-1765328228), changingPassword: true),
+                       .kdcUnreachable)
+    }
 }

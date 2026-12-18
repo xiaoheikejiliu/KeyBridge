@@ -2,7 +2,7 @@ import KeyBridgeShared
 import XCTest
 
 private actor Trace: KerberosClient, AgentDaemonService, LoginKeychainService {
-    enum Scenario { case success, oldAccepted, newAccepted, uncertain, denied, daemonError, vaultError, keychainError, cancelAfterAD, cancelAfterDaemon }
+    enum Scenario { case success, oldAccepted, newAccepted, uncertain, denied, policyRejected, daemonError, vaultError, keychainError, cancelAfterAD, cancelAfterDaemon }
     private let scenario: Scenario
     private var calls: [String] = []
     private var buffers: [SecureBuffer] = []
@@ -22,6 +22,7 @@ private actor Trace: KerberosClient, AgentDaemonService, LoginKeychainService {
         switch scenario {
         case .oldAccepted, .newAccepted, .uncertain: throw KerberosError.timedOut
         case .denied: throw KerberosError.incorrectPassword
+        case .policyRejected: throw KerberosError.passwordChangeRejected
         case .cancelAfterAD: withUnsafeCurrentTask { $0?.cancel() }
         default: break
         }
@@ -106,7 +107,9 @@ final class AgentPasswordWorkflowTests: XCTestCase {
         try await run(.newAccepted, expected: .synced, calls: ["AD", "TGT-new", "daemon", "keychain", "vault"])
         try await run(.oldAccepted, expected: .confirmedOldPassword, calls: ["AD", "TGT-new", "TGT-old"])
         try await run(.uncertain, expected: .indeterminate(.unreachable), calls: ["AD", "TGT-new"])
-        try await run(.denied, expected: .changeFailed, calls: ["AD"])
+        // 旧口令错与新口令被策略拒绝要分开提示；两者都不对账、不触碰本地。
+        try await run(.denied, expected: .incorrectOldPassword, calls: ["AD"])
+        try await run(.policyRejected, expected: .newPasswordRejected, calls: ["AD"])
     }
 
     func testPartialSyncAndCancellation() async throws {

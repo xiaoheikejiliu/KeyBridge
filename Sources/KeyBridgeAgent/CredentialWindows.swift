@@ -83,13 +83,22 @@ private struct CredentialForm: View {
     @ObservedObject var model: AgentViewModel
     @ObservedObject var fields: CredentialFields
     let close: () -> Void
-    @State private var username = ""
+    // 本机账号由 JIT 按 AD 短名建立，默认就是当前用户；仍可改。
+    @State private var username = NSUserName()
     @State private var submitted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(action.title).font(.title2.bold())
-            Text("域：\(config.kerberosRealm ?? "未配置")").foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                if let logo = NSImage(named: "KeyBridgeLogo") {
+                    Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit).frame(height: 44)
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(action.title).font(.title2.bold())
+                    Text("域：\(config.kerberosRealm ?? "未配置")").foregroundStyle(.secondary)
+                }
+            }
             if submitted {
                 if action != .login, let review = model.state.writeReview {
                     Text(review.message).fixedSize(horizontal: false, vertical: true)

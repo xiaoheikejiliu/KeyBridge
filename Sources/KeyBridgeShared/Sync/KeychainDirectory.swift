@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import IOKit
 
 /// 固定目录描述符；归档和恢复只在该目录内操作，不重新解析绝对路径。
 final class KeychainDirectory {
@@ -54,6 +55,30 @@ final class KeychainDirectory {
               info.st_mode & S_IFMT == S_IFREG, info.st_uid == owner,
               info.st_nlink == 1, info.st_mode & 0o022 == 0 else { return nil }
         return info
+    }
+
+    func subdirectory(_ name: String) -> stat? {
+        var info = stat()
+        guard Self.valid(name), fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner, info.st_mode & 0o022 == 0 else { return nil }
+        return info
+    }
+
+    func moveSubdirectory(_ source: String, _ destination: String, original: stat) -> Bool {
+        guard Self.valid(destination), let before = subdirectory(source), Self.same(before, original),
+              renameatx_np(fd, source, fd, destination, UInt32(RENAME_EXCL)) == 0,
+              let after = subdirectory(destination) else { return false }
+        return Self.same(after, original)
+    }
+
+    /// 本机钥匙串（Local Items）目录以本机硬件 UUID 命名，里面的 user.kb 是用户的数据保护钥匙包。
+    static func localItemsName() -> String? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard service != IO_OBJECT_NULL else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let uuid = IORegistryEntryCreateCFProperty(service, "IOPlatformUUID" as CFString, nil, 0)?
+            .takeRetainedValue() as? String, UUID(uuidString: uuid) != nil else { return nil }
+        return uuid
     }
 
     func move(_ source: String, _ destination: String, original: stat) -> Bool {

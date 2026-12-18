@@ -1,5 +1,7 @@
 # KeyBridge 使用与 macOS 虚拟机测试教程
 
+> 只想部署和使用 KeyBridge？先看面向管理员和员工的[使用教程](使用教程.md)。本文偏开发、构建和虚拟机测试。
+
 > 本文档基于 KeyBridge 当前仓库源码与打包脚本编写，涵盖**测试环境搭建（macOS 虚拟机 + 内网 AD 联通）**、**构建与签名**、**MDM 策略下发**、**安装与服务激活**、**日常使用与迁移 CLI**、**登录窗拦截验证**以及**安全模式应急回退**。
 
 ---
@@ -84,9 +86,18 @@ KeyBridge 依赖纯内网 AD，且**严格禁止明文 LDAP（389）**。请确�
 | **LDAPS (TCP 636)** | SASL/GSSAPI 绑定查询密码到期时间、账号状态与 `memberOf` | **强制校验证书主机名与企业根 CA** |
 
 ### 在虚拟机内信任企业根 CA 证书
-将 AD 域控（AD CS）的根 CA 证书（`.cer` / `.crt`）拷入虚拟机并写入系统钥匙串：
+生产环境请用 **MDM 下发**根证书（`com.apple.security.root` 载荷），MDM 下发的根证书对 SSL 完全受信。
+
+手动测试时要注意 macOS 27 的两个限制（实验室实测）：
+
+- **手动安装**的描述文件里的根证书，对 SSL 策略只记为「未指定」（`security dump-trust-settings -d` 可见 `Policy OID: SSL → kSecTrustSettingsResultUnspecified`），LDAPS 握手仍会被拒（`-9825`）。
+- 修改系统信任设置必须在**图形会话**里由管理员输入密码确认；`sudo` 或远程 shell 里执行会直接失败（`-60005`）。
+
+因此请在虚拟机桌面的「终端」里以管理员身份运行（会弹出密码框）：
 ```bash
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain /path/to/corp-root-ca.cer
+security add-trusted-cert -d -r trustRoot -p ssl /path/to/corp-root-ca.cer
+# 确认 SSL 策略下已受信（应输出 certificate verification successful）
+security verify-cert -c /path/to/dc1.pem -p ssl -s dc1.ad.example.com
 ```
 并在虚拟机内做一次基础连通性预检：
 ```bash
@@ -173,7 +184,7 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    ```bash
    sudo installer -pkg /path/to/KeyBridge-0.1.0.pkg -target /
    ```
-   > **安装安全前提**：`preinstall` 钩子会校验 `/Applications/KeyBridgeAgent.app`、`/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle`、`/Library/PrivilegedHelperTools/com.keybridge.daemon`、`/usr/local/bin/keybridge-migrate`、`/Library/Application Support/KeyBridge` 及其父目录均不能是符号链接、不能由非 root 所有或被组/其他用户写入（`/Applications` 允许 `root:admin`）。
+   > **安装安全前提**：`preinstall` 钩子会校验 `/Applications/KeyBridgeAgent.app`、`/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle`、`/Library/PrivilegedHelperTools/com.keybridge.daemon`、`/usr/local/bin/keybridge-migrate`、`/usr/local/bin/keybridge-admin`、`/Library/Application Support/KeyBridge` 及其父目录均不能是符号链接、不能由非 root 所有或被组/其他用户写入（`/Applications` 允许 `root:admin`）。
 
    安装后脚本（`postinstall`）仅校验并加固权限，**不会自动拉起服务，也不会修改 `/var/db/auth.db`**。
 
@@ -188,14 +199,14 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    sudo launchctl print "gui/${USER_UID}/com.keybridge.agent" || \
      sudo launchctl bootstrap "gui/${USER_UID}" /Library/LaunchAgents/com.keybridge.agent.plist
    ```
-   > 注：`com.keybridge.daemon` 按 Mach XPC 请求按需拉起，未收到 XPC 请求时不一定会一直显示为 running。
+   > 注：`com.keybridge.daemon` 设置了 `RunAtLoad`，开机即由 launchd 拉起并常驻（异常退出会自动重启），以便系统更新重置登录规则后，在登录窗口阶段、首次登录前完成 AuthDB 自愈；它同时仍响应 Mach XPC 请求。升级安装后旧进程不会自动替换，需重启或执行 `sudo launchctl kickstart -k system/com.keybridge.daemon`。
 
 ---
 
 ## 7. 日常使用与功能验证
 
 ### 7.1 菜单栏代理（`KeyBridgeAgent`）
-启动后右上角菜单栏出现钥匙图标（绿色正常 / 橙色临期告警 / 红色过期 / 灰色离线或未知），点击可查看：
+启动后右上角菜单栏出现 KeyBridge 标志（正常时原色；临期告警右下角加橙点；已过期加红点；离线或未知时整体变淡），点击可查看：
 - **域 / Realm / Kerberos 票据状态 / 域密码剩余天数 / 服务健康状态**
 - **上次成功同步时间与结果**
 - 操作入口：
@@ -234,11 +245,40 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    sudo KEYBRIDGE_ALLOW_SYSTEM_WRITE=1 \
      /usr/local/bin/keybridge-migrate run --user alice --execute
    ```
-   若中途中断，可用输出中的 `operationID` 断点续跑：
+   退域时，程序从已审批且重新核对的记录中取得网络用户名。管理员无需提供域密码。请分别核对 Mac 的绑定状态和域控的计算机对象。即使 Mac 已解除绑定，域控仍可能保留该对象。不要为了完成本机迁移而手动删除它。
+
+   中断后先记录 `operationID`、CLI 退出码、`phase`、`rollback` 和退域状态。文本输出中的 `dsconfigad` 对应 JSON 的 `detach`。只有 `stage=exit` 的 `code` 是退域命令的正常退出码，`stage=signal` 的 `code` 是信号编号。`beforeSnapshot` 或 `launchRequested` 不能证明命令已启动。`verificationOnly` 表示本次仅复验。即使命令退出码为 0，也须检查最终的 `phase` 并完成本人登录验证。
+
+#### 7.2.1 退出 14 或中断后的管理员恢复
+
+1. **先保住访问。** 让独立本地管理员保持登录，确认系统卷能恢复。保留写前备份和当前失败现场。不要重跑原迁移、重复退域、删除操作目录、手工拼回目录属性、重置目标密码或修改卷授权。
+2. **核对操作。** 使用本次输出中的 UUID，核实设备、系统版本、目标及原动作清单。只读查看检查点和客户端绑定状态。不要打印整个事务日志或用户备份。
+
+   ```bash
+   sudo /usr/bin/plutil -extract point xml1 -o - "/private/var/db/com.keybridge.client/migration/<UUID>/journal.plist"
+   /usr/sbin/dsconfigad -show
+   ```
+
+   请域管理员独立核对原计算机对象。对照原始 UID、GUID、主组、Home 归属和 ACL。缺少有效操作编号、检查点、有效审批或可恢复备份，或者证据矛盾时，停止写入并升级处理。
+3. **按检查点处置。** `backedUp`、`localVerified` 或 `rolledBack` 会先核对日志与实际状态，再尝试补偿或确认回滚。`unbindIntent` 与 `machineVerified` 只复验最终状态，不再次调用退域命令。即使最后一个本地步骤已确认，也不能据此认定退域成功。已是 `manualIntervention` 时停止，不重复调用。
+4. **需要复核时只执行一次。** 确认目标已注销，使用已核验的受保护 Release 构建和与原事务相符的本次审批。过期审批由授权方重新签发，禁止手改。将占位符替换为原 UUID。
+
    ```bash
    sudo KEYBRIDGE_ALLOW_SYSTEM_WRITE=1 \
      /usr/local/bin/keybridge-migrate run --resume <UUID> --execute
    ```
+
+5. **按实际结果收尾。** 退出 13 且 `rollback=verified` 表示产品已验证回滚。退出 0 且 `phase=machineVerified` 后仍须由目标本人在断网重启后登录原桌面，核对 UID、GUID、Home、文件内容、权限、令牌及适用的卷解锁。退出 14、仍绑定、目标无法登录或检查点不一致均须停止迁移写入。保留独立管理员与失败副本，交由授权的设备及域管理员按下节判断是否能恢复业务。
+
+#### 7.2.2 已转换但仍绑定时的管理员灾备恢复
+
+以下流程适用于已获授权、能恢复完整客户机备份且域机器信任仍有效的环境。它不重放退域命令。缺少可还原的写前备份、恢复权限、加密卷恢复能力或可信的域侧对照时，保留原机和独立管理员，转交灾备负责人。
+
+1. 记录原操作编号、检查点、审批对应的机器和账号。确认客户端仍绑定，域管理员核对原计算机对象和机器信任是否已变化。保留原事务目录所在的受限整机副本，禁止把用户记录或认证资料另行导出。
+2. 暂停业务写入，让用户退出。对照备份时间确认后续新增或更改的业务文件。使用已批准的备份工具保存需要回填的数据和元数据清单。核对目录边界、内容摘要、属主、组、模式、ACL、扩展属性及链接。涉及系统状态、目录记录、钥匙串或无法确认的冲突时，交由对应的恢复负责人处置。
+3. 正常关闭受影响的客户机。使用现有灾备平台恢复同一设备写前的完整系统和数据卷，保留当前域控。虚拟机应核对机型、磁盘和固件文件的身份与备份摘要，确保原机与恢复机不会同时上线。先由独立管理员检查设备、绑定、本地移动记录、Home 和域服务。如信任不符或数据缺失则隔离恢复机，停止后续操作。
+4. 在目标退出时，通过受支持的备份恢复功能按清单回填增量。先确认目标路径安全且无冲突，不覆盖更新的数据。对照原清单完整验证权限和有效访问。不得用整体改属主或移除 ACL 消除差异。
+5. 由目标本人在真实登录窗口先在线登录，再断开域控重启并重新登录。核对新会话的 UID、GUID、原 Home、Finder、钥匙串、业务读写、令牌和卷解锁能力。恢复连接后复核域状态。未通过时保留两套副本并停止。分别记录业务恢复与产品事务结果，恢复旧环境不代表原事务已回滚或迁移成功。以后若需迁移，应重新扫描和审批。
 
 ### 7.3 开启并验证登录窗口插件（`KeyBridgeAuth.bundle`）
 
@@ -251,7 +291,12 @@ openssl s_client -connect dc1.ad.example.com:636 -servername dc1.ad.example.com 
    ```
    预期会看到有序的 `KeyBridgeAuth:login` 与 `KeyBridgeAuth:apply,privileged`，且 `/private/var/backups/KeyBridgeAuthDB/` 下已生成原始规则快照。
 5. **建议测试的 4 个登录窗场景**：
-   - **密码漂移同步**：在 Windows/AD 端把测试用户密码改为 `NewPass`，在 macOS 虚拟机登录窗输入新密码 -> 触发 `OldPasswordPluginView` 弹窗输入旧本地密码 -> 登录成功后本地密码、钥匙串同步为 `NewPass`。
+   - **密码漂移同步**：在 Windows/AD 端把测试用户密码改为 `NewPass`，在 macOS 虚拟机登录窗输入新密码 -> 认证对话框里出现「域密码已更新。请输入旧的 Mac 登录密码…」输入框（macOS 27 的新版对话框要先点「使用密码…」才会出现「好」按钮）-> 输入旧本地密码并确认 -> 登录成功后本地密码、钥匙串同步为 `NewPass`。
+     - 输入框有 120 秒时限，不占 5 秒网络预算；超时按放行处理，随后系统会用新密码校验本地账号，所以这次登录会失败，重试即可。
+     - 点「取消」会取消本次登录；旧密码输错时同步不会执行，这次登录同样失败，重新登录会再次询问。
+     - 排查：`log show --last 10m --predicate 'subsystem == "com.keybridge.client" AND category == "authPlugin"'` 会记录输入框的退出路径（`ok-button`、`cancel-button`、`empty-input`、`deactivated` 等），不含口令。
+     - 同步结果看 `category == "sync"`：成功时依次是 `keychain worker finished: 0` 和 `event=passwordSync outcome=success`。工作进程的其他退出码：10 账号或身份切换失败、11 钥匙串路径不安全、12 输入无效、13 无法启动或超时、14 钥匙串改口令失败。
+     - 钥匙串没同步上时，macOS 登录后会把旧钥匙串改名为 `~/Library/Keychains/login_renamed_1.keychain-db` 并新建空钥匙串（不弹任何提示）。看到这个文件说明那次同步失败，旧数据都在改名后的文件里。
    - **JIT 首次登录建号**：使用从未登录过该虚拟机的 AD 账号在登录窗输入域凭据 -> 自动创建标准本地账号与主目录并进入桌面。
    - **断网容灾**：断开虚拟机虚拟网卡，尝试在登录窗用本地密码登录 -> 应在 `networkTimeout`（≤ 5 秒）内无感降级到本地验证放行。
    - **管理员逃生**：使用 `emergencyEscapeAccounts` 中的 `localadmin` 登录，应直接走本地逃生通道。

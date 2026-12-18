@@ -3,6 +3,10 @@ import XCTest
 @testable import KeyBridgeShared
 
 final class MigrationInspectionTests: XCTestCase {
+    func testTypedDirectoryPresentation() throws { try MobileAccountCases.representation() }
+    func testUniqueTokenDisplayName() throws { try MobileAccountCases.tokenIdentity() }
+    func testQualifiedMobileHomePreservation() throws { try MobileAccountCases.accountAndHome() }
+
     func testLocalEnumerationUsesSDKMatchAny() {
         XCTAssertEqual(SystemProbe.matchAny, ODMatchType(kODMatchAny))
         XCTAssertEqual(SystemProbe.matchAny, 1)

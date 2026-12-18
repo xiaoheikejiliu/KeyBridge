@@ -38,7 +38,7 @@
       </dict></dict>
       <!-- 守护进程与认证路由的附加策略：不属于通用解析器，但在同一偏好域强制下发。 -->
       <dict><key>mcx_preference_settings</key><dict>
-        <!-- M08：与 ADGroupPrivilegeMapper 参数对应的预留键；当前版本尚未从 MDM 接线。
+        <!-- M08：登录窗口 JIT 建号时由 KeyBridgeConfig.makeJITPrivilegeMapper() 读取，映射为 ADGroupPrivilegeMapper；任一键无效即全部拒绝。
              双保险：默认所有获准建号者均为标准用户。仅在显式启用 allowJITAdminElevation，
              且 adminGroups 配置了专用 AD 安全组的完整 DN 并命中用户组成员身份时才允许提权。
              不要使用短 CN；blockedGroups 拒绝建号，deniedNames 为拒绝的本地短名。 -->
@@ -50,6 +50,12 @@
         <!-- M10：默认禁止 AuthDB 自愈写入。仅在验证签名、本地登录和应急回退后，才由 MDM 强制开启。 -->
         <key>authDBRepairEnabled</key><false/>
 
+        <!-- M09：员工忘了旧密码时（常见于 IT 在 AD 里重置密码），是否在登录窗口的旧密码提示里提供
+             「忘了旧密码」。还要用 keybridge-admin 在每台 Mac 上保存一个有 SecureToken 的本机管理员，
+             两样都有才显示。选了它，本地密码由这个管理员重置成新的域密码，旧钥匙串改名留在原目录，
+             里面保存的密码和证书在本机不再可用。默认关闭，此时只能由 IT 处理。 -->
+        <key>allowKeychainReset</key><false/>
+
         <!-- M11：默认禁用管理员绕过。启用后仍须是已验证的本地管理员并精确命中短名（区分大小写）。
              不要添加共享账号、普通账号或通配符。安全模式本地回退独立于此开关。 -->
         <key>emergencyEscapeEnabled</key><false/>
@@ -59,5 +65,16 @@
         -->
       </dict></dict></array>
     </dict></dict>
+  </dict>
+  <!-- 开了 FileVault 的 Mac 必须带上这一段：系统默认在开机解锁磁盘后直接进桌面，不经过登录窗口，
+       KeyBridge 拿不到新的域密码，也就不会同步。关掉后，员工解锁磁盘后还要在登录窗口再输一次密码。
+       已有统一的登录窗口描述文件时，把 DisableFDEAutoLogin 加到那份里即可，不要重复下发。 -->
+  <dict>
+    <key>PayloadType</key><string>com.apple.loginwindow</string>
+    <key>PayloadVersion</key><integer>1</integer>
+    <key>PayloadIdentifier</key><string>com.keybridge.example.loginwindow</string>
+    <key>PayloadUUID</key><string>07BDD3C8-AA01-4D15-A307-06CAD443FC20</string>
+    <key>PayloadDisplayName</key><string>开机解锁后仍经过登录窗口</string>
+    <key>DisableFDEAutoLogin</key><true/>
   </dict></array>
 </dict></plist>

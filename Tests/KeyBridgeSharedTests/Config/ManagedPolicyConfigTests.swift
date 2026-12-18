@@ -13,6 +13,7 @@ final class ManagedPolicyConfigTests: XCTestCase {
         "allowJITAdminElevation": true, "adminGroups": [adminDN], "blockedGroups": ["Suspended"],
         "deniedNames": ["Reserved"], "authDBRepairEnabled": true, "emergencyEscapeEnabled": true,
         "emergencyEscapeAccounts": ["_Recovery"], "emergencyEscapeTrigger": "Desk-1",
+        "allowKeychainReset": true,
     ] }
 
     private var policyWithManualSync: [String: Any] {
@@ -28,6 +29,7 @@ final class ManagedPolicyConfigTests: XCTestCase {
         XCTAssertFalse(config.allowManualSync, file: file, line: line)
         XCTAssertFalse(config.allowJITAdminElevation, file: file, line: line)
         XCTAssertFalse(config.authDBRepairEnabled, file: file, line: line)
+        XCTAssertEqual(config.keychainResetPolicy, .deny, file: file, line: line)
         XCTAssertFalse(config.emergencyEscapeEnabled, file: file, line: line)
         XCTAssertNil(config.makeEmergencyEscapePolicy(), file: file, line: line)
         XCTAssertEqual(config.invalidKDCOverrides, keys.contains(.kdcOverrides), file: file, line: line)
@@ -157,6 +159,7 @@ final class ManagedPolicyConfigTests: XCTestCase {
         XCTAssertTrue(config.blockedGroups.isEmpty)
         XCTAssertTrue(config.deniedNames.isEmpty)
         XCTAssertFalse(config.authDBRepairEnabled)
+        XCTAssertEqual(config.keychainResetPolicy, .deny)
         XCTAssertFalse(config.emergencyEscapeEnabled)
         XCTAssertTrue(config.emergencyEscapeAccounts.isEmpty)
         XCTAssertNil(config.emergencyEscapeTrigger)
@@ -176,6 +179,7 @@ final class ManagedPolicyConfigTests: XCTestCase {
         let c = snapshot.config
         XCTAssertTrue(c.allowJITAdminElevation)
         XCTAssertTrue(c.authDBRepairEnabled)
+        XCTAssertEqual(c.keychainResetPolicy, .allowArchiveAndRebuild)
         XCTAssertTrue(c.emergencyEscapeEnabled)
         XCTAssertEqual(c.adminGroups, [adminDN])
         XCTAssertEqual(c.blockedGroups, ["Suspended"])
@@ -188,6 +192,18 @@ final class ManagedPolicyConfigTests: XCTestCase {
         XCTAssertTrue(mapper.isBlocked(username: "reserved", memberOf: [adminDN]))
         XCTAssertTrue(mapper.isBlocked(username: "worker", memberOf: [adminDN, "CN=Suspended"]))
         XCTAssertFalse(mapper.isBlocked(username: "worker", memberOf: [adminDN]))
+    }
+
+    /// 「忘了旧密码：归档旧钥匙串并新建」会让旧钥匙串里的内容在本机不可用，只能由 MDM 显式打开，且只认布尔值。
+    func testKeychainResetIsOffUnlessExplicitlyEnabled() {
+        for raw: Any in [1, "true", "YES", [true]] {
+            let parsed = KeyBridgeConfig.parse(["allowKeychainReset": raw])
+            XCTAssertEqual(parsed.issues.map(\.key), [.allowKeychainReset])
+            XCTAssertEqual(parsed.config.keychainResetPolicy, .deny)
+        }
+        XCTAssertEqual(KeyBridgeConfig.parse(["allowKeychainReset": false]).config.keychainResetPolicy, .deny)
+        XCTAssertEqual(KeyBridgeConfig.parse(["allowKeychainReset": true]).config.keychainResetPolicy, .allowArchiveAndRebuild)
+        XCTAssertTrue(ConfigKey.allowKeychainReset.requiresManagement)
     }
 
     func testMissingOrDisabledJITSwitchNeverElevates() {

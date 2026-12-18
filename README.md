@@ -1,5 +1,7 @@
 ![KeyBridge 品牌封面：面向内网 Active Directory 的 macOS 身份认证客户端](docs/assets/banner.jpeg)
 
+<img src="Branding/KeyBridgeLogo.png" alt="KeyBridge 标志" width="80">
+
 # KeyBridge
 
 > 面向纯内网 Active Directory 环境的 macOS 免加域身份认证与密码同步客户端。
@@ -62,29 +64,34 @@ KeyBridge 严格遵循最小权限原则，划分为用户态、特权守护态�
 ```
 
 - **交互式架构图与数据流程图（Archify 规范）**：本地浏览器直接打开 [`docs/keybridge-prd.html`](./docs/keybridge-prd.html)（支持 Dark / Light / Blueprint 主题切换、Semantic Passport 节点详情、Upstream/Downstream 可达性追踪及 3 场景图文联动步进演练）。
+- **使用教程（部署与日常使用）**：查阅 [`docs/使用教程.md`](./docs/使用教程.md)。
+- **开发与虚拟机测试教程**：查阅 [`docs/TUTORIAL.md`](./docs/TUTORIAL.md)。
 - **完整产品需求文档（Markdown）**：查阅 [`docs/PRD.md`](./docs/PRD.md)。
 
 ---
 
 ## 开发路线图（Roadmap）
 
+> 状态（2026-12-16）：M01–M12 均已实现，并用 Developer ID 签名的 `.pkg` 在 macOS 27 虚拟机 + Samba AD 实验室里验收（登录插件经授权测试入口驱动）。
+> 还需在真实环境确认：MDM 下发新描述文件后运行中进程的热加载（M02）、开启 FileVault 时的 SecureToken 同步（M09），以及在真实登录窗口走一遍漂移、离线和逃生场景。
+
 ### Phase 1 · MVP（退域治理与菜单栏同步）
-- [ ] `M01` 存量 AD 移动账号无损转标准本地账号迁移工具（保留 UID / Home / SecureToken）
-- [ ] `M02` MDM `.mobileconfig` 策略解析与热加载器
-- [ ] `M03` 基于 `GSS.framework` 的 Kerberos TGT 申请、自动续期与 `kpasswd` 改密引擎
-- [ ] `M04` LDAPS（636）+ SASL 域密码到期巡检与阶梯通知
-- [ ] `M05` `KeyBridgeAgent`（LaunchAgent）菜单栏状态展示与自助改密窗口
-- [ ] `M06` `KeyBridgeDaemon`（LaunchDaemon）与双向代码签名校验的 Mach XPC 服务
+- [x] `M01` 存量 AD 移动账号无损转标准本地账号迁移工具（保留 UID / Home / SecureToken）
+- [x] `M02` MDM `.mobileconfig` 策略解析与热加载器
+- [x] `M03` 基于 `GSS.framework` 的 Kerberos TGT 申请、自动续期与 `kpasswd` 改密引擎
+- [x] `M04` LDAPS（636）+ SASL 域密码到期巡检与阶梯通知
+- [x] `M05` `KeyBridgeAgent`（LaunchAgent）菜单栏状态展示与自助改密窗口
+- [x] `M06` `KeyBridgeDaemon`（LaunchDaemon）与双向代码签名校验的 Mach XPC 服务
 
 ### Phase 2 · 核心能力（登录窗拦截与系统自愈）
-- [ ] `M07` `KeyBridgeAuth.bundle`（`Authorization Plugin`）接管 `system.login.console`
-- [ ] `M08` 首次登录 JIT 本地账号动态创建与 AD 安全组权限映射
-- [ ] `M09` OpenDirectory + Login Keychain + FileVault/SecureToken 三端原子协同同步
-- [ ] `M10` `AuthDB` 完整性巡检与 macOS OTA 升级自动自愈看门狗
+- [x] `M07` `KeyBridgeAuth.bundle`（`Authorization Plugin`）接管 `system.login.console`
+- [x] `M08` 首次登录 JIT 本地账号动态创建与 AD 安全组权限映射
+- [x] `M09` OpenDirectory + Login Keychain + FileVault/SecureToken 三端原子协同同步
+- [x] `M10` `AuthDB` 完整性巡检与 macOS OTA 升级自动自愈看门狗
 
 ### Phase 3 · 高可用与可观测性
-- [ ] `M11` `NWPathMonitor` 离线无感降级（≤ 5s 超时保护）与管理员本地紧急逃生通道
-- [ ] `M12` Apple Unified Logging 脱敏审计与 MDM 终端同步健康度回传
+- [x] `M11` `NWPathMonitor` 离线无感降级（≤ 5s 超时保护）与管理员本地紧急逃生通道
+- [x] `M12` Apple Unified Logging 脱敏审计与 MDM 终端同步健康度回传
 
 ---
 

@@ -43,10 +43,11 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         defer { newPassword.wipe() }
         guard newPassword.validSyncInput else { throw .invalidInput }
         let (directory, parent, original) = try login(username)
-        try Self.archiveAndRebuildOpened(directory: directory, parent: parent, original: original, newPassword: newPassword)
+        try Self.archiveAndRebuildOpened(directory: directory, parent: parent, original: original, newPassword: newPassword,
+                                         localItems: KeychainDirectory.localItemsName())
     }
 
-    fileprivate static func reencryptOpened(directory: KeychainDirectory, parent: String, original: stat,
+    static func reencryptOpened(directory: KeychainDirectory, parent: String, original: stat,
                                             oldPassword: SecureBuffer, newPassword: SecureBuffer,
                                             beforeCommit: @Sendable () -> Bool = { true }) throws(KeychainSyncError) {
         let path = parent + "/" + KeychainDirectory.login
@@ -71,22 +72,42 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         guard status == errSecSuccess else { throw .changeFailed }
     }
 
-    fileprivate static func archiveAndRebuildOpened(directory: KeychainDirectory, parent: String, original: stat,
-                                                    newPassword: SecureBuffer,
+    /// 没有旧密码时，本机钥匙串目录（localItems，见 `KeychainDirectory.localItemsName`）也一并改名归档：
+    /// 里面的 user.kb 只能用旧密码改，不归档的话登录钥匙串换了，数据保护钥匙包仍是旧密码，
+    /// 本机钥匙串里的项目都打不开（2026-12-18 虚拟机实测）。下次登录时系统用当时的登录密码新建。
+    static func archiveAndRebuildOpened(directory: KeychainDirectory, parent: String, original: stat,
+                                                    newPassword: SecureBuffer, localItems: String?,
                                                     beforeCommit: @Sendable () -> Bool = { true }) throws(KeychainSyncError) {
         let name = KeychainDirectory.login
         let path = parent + "/" + name
         guard beforeCommit() else { throw .unavailable }
-        try Self.archive(path: name, moveExclusive: { directory.move($0, $1, original: original) }) {
-            guard directory.matches(parent), beforeCommit() else { return false }
-            var keychain: SecKeychain?
-            let status = newPassword.withUnsafeBytes { bytes in
-                SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+        let movedLocalItems = try Self.archiveLocalItems(localItems, in: directory)
+        do {
+            try Self.archive(path: name, moveExclusive: { directory.move($0, $1, original: original) }) {
+                guard directory.matches(parent), beforeCommit() else { return false }
+                var keychain: SecKeychain?
+                let status = newPassword.withUnsafeBytes { bytes in
+                    SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+                }
+                guard status == errSecSuccess, keychain != nil, directory.matches(parent),
+                      let replacement = directory.file(name) else { return false }
+                return !KeychainDirectory.same(original, replacement)
             }
-            guard status == errSecSuccess, keychain != nil, directory.matches(parent),
-                  let replacement = directory.file(name) else { return false }
-            return !KeychainDirectory.same(original, replacement)
+        } catch {
+            // 登录钥匙串原样放回了，本机钥匙串目录也放回去，保持一致。
+            if error == .archiveFailed || error == .rebuildFailedOriginalRestored, let moved = movedLocalItems {
+                _ = directory.moveSubdirectory(moved.archived, moved.name, original: moved.info)
+            }
+            throw error
         }
+    }
+
+    static func archiveLocalItems(_ name: String?, in directory: KeychainDirectory)
+        throws(KeychainSyncError) -> (name: String, archived: String, info: stat)? {
+        guard let name, let info = directory.subdirectory(name) else { return nil }
+        let archived = name + ".archived-" + UUID().uuidString
+        guard directory.moveSubdirectory(name, archived, original: info) else { throw .archiveFailed }
+        return (name, archived, info)
     }
 
     // 同目录独占改名，不覆盖已有备份。若创建留下了文件，也绝不删除或覆盖它。
@@ -101,134 +122,46 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
     }
 }
 
-/// 供 root authorizationhost 使用：在独立短寿命线程上临时切换至目标用户 (uid, gid) 后操作其登录钥匙串，
-/// 完成后显式校验恢复结果并立即销毁该线程，绝不污染调用方共享线程身份，也不创建 root 属主钥匙串。
+/// 供 root authorizationhost 使用：把改口令交给独立的工作进程（见 `KeychainWorker`）。
+/// 不能在本进程里切线程身份去做：securityd 按进程的审计会话选 AKS 钥匙包，登录窗口的会话不属于目标用户。
 public struct PrivilegedUserKeychainAdapter: KeychainSyncAdapter {
     private let effectiveUID: @Sendable () -> uid_t
-    private let switchIdentity: @Sendable (uid_t, gid_t) -> Int32
-    private let restoreIdentity: @Sendable () -> Int32
     private let beforeCommit: @Sendable () -> Bool
-    private let lookupAccount: @Sendable (String) -> (uid: uid_t, gid: gid_t, home: String)?
-    private let executeInContext: @Sendable (String, uid_t, String, @Sendable (KeychainDirectory, String, stat) throws(KeychainSyncError) -> Void) throws(KeychainSyncError) -> Void
-
-    // Darwin <sys/kauth.h>: KAUTH_UID_NONE / KAUTH_GID_NONE = (~0 - 100)，用于恢复线程默认凭据。
-    private static let kauthUIDNone: uid_t = ~uid_t(0) - 100
-    private static let kauthGIDNone: gid_t = ~gid_t(0) - 100
+    private let runWorker: @Sendable (SecureBuffer) -> Int32?
 
     public init(beforeCommit: @escaping @Sendable () -> Bool = { true }) {
-        self.init(
-            effectiveUID: { geteuid() },
-            switchIdentity: { pthread_setugid_np($0, $1) },
-            restoreIdentity: { pthread_setugid_np(Self.kauthUIDNone, Self.kauthGIDNone) },
-            beforeCommit: beforeCommit,
-            lookupAccount: { username in
-                guard let account = try? SyncAccount.lookup(username) else { return nil }
-                return (account.uid, account.gid, account.home)
-            },
-            executeInContext: { _, uid, home, body throws(KeychainSyncError) in
-                let directory = try KeychainDirectory.openHome(home, owner: uid)
-                let parent = home + "/Library/Keychains"
-                guard directory.matches(parent), let info = directory.file(KeychainDirectory.login) else {
-                    throw .unsafePath
-                }
-                try body(directory, parent, info)
-            }
-        )
+        let worker = KeychainWorkerCommandRunner.installed
+        self.init(effectiveUID: { geteuid() }, beforeCommit: beforeCommit, runWorker: { worker.run(input: $0) })
     }
 
     init(effectiveUID: @escaping @Sendable () -> uid_t,
-         switchIdentity: @escaping @Sendable (uid_t, gid_t) -> Int32,
-         restoreIdentity: @escaping @Sendable () -> Int32,
          beforeCommit: @escaping @Sendable () -> Bool = { true },
-         lookupAccount: @escaping @Sendable (String) -> (uid: uid_t, gid: gid_t, home: String)? = { username in
-             guard let account = try? SyncAccount.lookup(username) else { return nil }
-             return (account.uid, account.gid, account.home)
-         },
-         executeInContext: @escaping @Sendable (String, uid_t, String, @Sendable (KeychainDirectory, String, stat) throws(KeychainSyncError) -> Void) throws(KeychainSyncError) -> Void = { _, uid, home, body throws(KeychainSyncError) in
-             let directory = try KeychainDirectory.openHome(home, owner: uid)
-             let parent = home + "/Library/Keychains"
-             guard directory.matches(parent), let info = directory.file(KeychainDirectory.login) else {
-                 throw .unsafePath
-             }
-             try body(directory, parent, info)
-         }) {
+         runWorker: @escaping @Sendable (SecureBuffer) -> Int32?) {
         self.effectiveUID = effectiveUID
-        self.switchIdentity = switchIdentity
-        self.restoreIdentity = restoreIdentity
         self.beforeCommit = beforeCommit
-        self.lookupAccount = lookupAccount
-        self.executeInContext = executeInContext
+        self.runWorker = runWorker
     }
 
     public func reencrypt(username: String, oldPassword: SecureBuffer, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { oldPassword.wipe(); newPassword.wipe() }
         guard oldPassword !== newPassword, oldPassword.validSyncInput, newPassword.validSyncInput else { throw .invalidInput }
-        let check = beforeCommit
-        try withTargetUser(username) { (directory, parent, original) throws(KeychainSyncError) in
-            try LoginKeychainAdapter.reencryptOpened(directory: directory, parent: parent, original: original,
-                                                     oldPassword: oldPassword, newPassword: newPassword,
-                                                     beforeCommit: check)
-        }
+        try perform(.reencrypt, username: username, oldPassword: oldPassword, newPassword: newPassword)
     }
 
     public func archiveAndRebuild(username: String, newPassword: SecureBuffer) throws(KeychainSyncError) {
         defer { newPassword.wipe() }
         guard newPassword.validSyncInput else { throw .invalidInput }
-        let check = beforeCommit
-        try withTargetUser(username) { (directory, parent, original) throws(KeychainSyncError) in
-            try LoginKeychainAdapter.archiveAndRebuildOpened(directory: directory, parent: parent, original: original,
-                                                             newPassword: newPassword, beforeCommit: check)
-        }
+        try perform(.archive, username: username, oldPassword: nil, newPassword: newPassword)
     }
 
-    private final class ThreadJob: @unchecked Sendable {
-        let run: () -> Result<Void, KeychainSyncError>
-        var result: Result<Void, KeychainSyncError> = .failure(.unavailable)
-        init(_ run: @escaping () -> Result<Void, KeychainSyncError>) { self.run = run }
-    }
-
-    private func withTargetUser(_ username: String,
-                                body: @escaping @Sendable (KeychainDirectory, String, stat) throws(KeychainSyncError) -> Void) throws(KeychainSyncError) {
+    private func perform(_ action: KeychainWorker.Action, username: String, oldPassword: SecureBuffer?,
+                         newPassword: SecureBuffer) throws(KeychainSyncError) {
         guard beforeCommit() else { throw .unavailable }
-        guard effectiveUID() == 0, let account = lookupAccount(username), account.uid >= 501, account.gid > 0 else {
-            throw .wrongUserContext
-        }
-        // 在独立一次性 POSIX 线程中切换凭据并退出销毁，彻底避免污染 authorizationhost 共享线程池。
-        let job = ThreadJob { [effectiveUID, switchIdentity, restoreIdentity, beforeCommit, executeInContext] in
-            guard beforeCommit() else { return .failure(.unavailable) }
-            guard switchIdentity(account.uid, account.gid) == 0 else { return .failure(.wrongUserContext) }
-            let outcome: Result<Void, KeychainSyncError>
-            do {
-                guard beforeCommit() else { throw KeychainSyncError.unavailable }
-                try executeInContext(username, account.uid, account.home, body)
-                outcome = .success(())
-            } catch let error as KeychainSyncError {
-                outcome = .failure(error)
-            } catch {
-                outcome = .failure(.unavailable)
-            }
-            let restored = restoreIdentity() == 0 && effectiveUID() == 0
-            if !restored {
-                KeyBridgeLog.record(.failed, category: .sync)
-                return .failure(.wrongUserContext)
-            }
-            return outcome
-        }
-        let opaque = Unmanaged.passRetained(job).toOpaque()
-        var thread: pthread_t?
-        let created = pthread_create(&thread, nil, { raw in
-            let box = Unmanaged<ThreadJob>.fromOpaque(raw).takeRetainedValue()
-            box.result = box.run()
-            return nil
-        }, opaque)
-        guard created == 0, let thread else {
-            Unmanaged<ThreadJob>.fromOpaque(opaque).release()
-            throw .unavailable
-        }
-        guard pthread_join(thread, nil) == 0 else { throw .unavailable }
-        switch job.result {
-        case .success: return
-        case .failure(let error): throw error
-        }
+        guard effectiveUID() == 0 else { throw .wrongUserContext }
+        let request = try KeychainWorker.encode(action: action, username: username,
+                                                oldPassword: oldPassword, newPassword: newPassword)
+        defer { request.wipe() }
+        guard beforeCommit() else { throw .unavailable }
+        if let error = KeychainWorker.outcome(runWorker(request)) { throw error }
     }
 }

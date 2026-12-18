@@ -8,7 +8,7 @@ public enum ConfigKey: String, CaseIterable, Sendable {
     case adDomain, kerberosRealm, kdcOverrides, ldapsHost, ldapsPort
     case passwordExpiryWarningDays, ticketRenewThreshold, networkTimeout, allowManualSync
     case allowJITAdminElevation, adminGroups, blockedGroups, deniedNames, authDBRepairEnabled
-    case emergencyEscapeEnabled, emergencyEscapeAccounts, emergencyEscapeTrigger
+    case emergencyEscapeEnabled, emergencyEscapeAccounts, emergencyEscapeTrigger, allowKeychainReset
 
     /// 本地开发偏好仅对通用配置开放；新增策略键默认要求强制来源。
     var requiresManagement: Bool {
@@ -50,10 +50,15 @@ public struct KeyBridgeConfig: Equatable, Sendable {
     public private(set) var emergencyEscapeEnabled = false
     public private(set) var emergencyEscapeAccounts: [String] = []
     public private(set) var emergencyEscapeTrigger: String?
+    /// 员工忘了旧密码时，是否允许在登录窗口「归档旧钥匙串并新建」。归档后旧钥匙串里的内容在本机不可用。
+    /// 还要用 keybridge-admin 保存有 SecureToken 的本机管理员才真正生效，见 LoginStageController.effectiveResetPolicy。
+    public private(set) var allowKeychainReset = false
     private var invalidJITRestrictions = false
     private var invalidEscapePolicy = false
 
     public init() {}
+
+    public var keychainResetPolicy: KeychainResetPolicy { allowKeychainReset ? .allowArchiveAndRebuild : .deny }
 
     public func makeJITPrivilegeMapper() -> ADGroupPrivilegeMapper {
         if invalidJITRestrictions { return .denyAll }
@@ -121,6 +126,7 @@ public struct KeyBridgeConfig: Equatable, Sendable {
         config.allowJITAdminElevation = flag(.allowJITAdminElevation)
         config.authDBRepairEnabled = flag(.authDBRepairEnabled)
         config.emergencyEscapeEnabled = flag(.emergencyEscapeEnabled)
+        config.allowKeychainReset = flag(.allowKeychainReset)
 
         func list(_ key: ConfigKey, rule: String, validate: ([String]) -> Bool) -> [String] {
             field(key, rule) { raw in
@@ -152,6 +158,7 @@ public struct KeyBridgeConfig: Equatable, Sendable {
             config.invalidEscapePolicy = true
             config.allowJITAdminElevation = false
             config.authDBRepairEnabled = false
+            config.allowKeychainReset = false
         }
         if config.invalidEscapePolicy { config.emergencyEscapeEnabled = false }
         return (config, issues)

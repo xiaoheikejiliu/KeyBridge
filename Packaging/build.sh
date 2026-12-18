@@ -75,6 +75,9 @@ fi
 
 run() {
     if ((dry_run)); then
+        # macOS 自带 bash 3.2 在 UTF-8 区域下用 %q 会把多字节字符拆成非法字节；
+        # 在 C 区域下统一输出 $'\NNN' 转义，路径含中文时仍是合法、可 eval 的 ASCII。
+        local LC_ALL=C
         printf '  %q' "$1"; shift
         printf ' %q' "$@"; printf '\n'
     else
@@ -83,17 +86,24 @@ run() {
 }
 
 run xcodegen generate --no-env --spec "$root/project.yml"
-for target in KeyBridgeAgent KeyBridgeDaemon KeyBridgeMigrator KeyBridgeAuthPlugin; do
+for target in KeyBridgeAgent KeyBridgeDaemon KeyBridgeMigrator KeyBridgeAdmin KeyBridgeAuthPlugin; do
     run /usr/bin/xcodebuild -project "$root/KeyBridge.xcodeproj" -scheme "$target" \
         -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$work/DerivedData" \
         'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
 done
 
 products="$work/DerivedData/Build/Products/Release"
+if ((!dry_run)); then
+    # 授权插件的旧密码界面依赖主 nib：SFAuthorizationPluginView 初始化时加载 NSMainNibFile，失败即返回 nil。
+    main_nib=$(/usr/libexec/PlistBuddy -c 'Print :NSMainNibFile' "$products/KeyBridgeAuth.bundle/Contents/Info.plist" 2>/dev/null) ||
+        fail '授权插件 Info.plist 缺少 NSMainNibFile'
+    [[ -e "$products/KeyBridgeAuth.bundle/Contents/Resources/$main_nib.nib" ]] || fail "授权插件缺少主 nib：$main_nib.nib"
+fi
 stage="$work/root"
 agent="$stage/Applications/KeyBridgeAgent.app"
 daemon="$stage/Library/PrivilegedHelperTools/com.keybridge.daemon"
 migrator="$stage/usr/local/bin/keybridge-migrate"
+admin_tool="$stage/usr/local/bin/keybridge-admin"
 plugin="$stage/Library/Security/SecurityAgentPlugins/KeyBridgeAuth.bundle"
 agent_plist="$stage/Library/LaunchAgents/com.keybridge.agent.plist"
 daemon_plist="$stage/Library/LaunchDaemons/com.keybridge.daemon.plist"
@@ -104,6 +114,7 @@ run /usr/bin/ditto --noqtn --noacl --norsrc "$products/KeyBridgeAuth.bundle" "$p
 run /bin/chmod -R go-w "$agent" "$plugin"
 run /usr/bin/install -m 0755 "$products/KeyBridgeDaemon" "$daemon"
 run /usr/bin/install -m 0755 "$products/KeyBridgeMigrator" "$migrator"
+run /usr/bin/install -m 0755 "$products/KeyBridgeAdmin" "$admin_tool"
 run /usr/bin/install -m 0644 "$root/Packaging/com.keybridge.agent.plist" "$agent_plist"
 run /usr/bin/install -m 0644 "$root/Packaging/com.keybridge.daemon.plist" "$daemon_plist"
 run /usr/bin/plutil -lint -- "$agent_plist" "$daemon_plist" "$root/Packaging/components.plist" "$root/Packaging/requirements.plist"
@@ -118,6 +129,7 @@ if [[ -n $sign_app ]]; then
     sign_code "$agent" com.keybridge.agent
     sign_code "$daemon" com.keybridge.daemon
     sign_code "$migrator" com.keybridge.migrator
+    sign_code "$admin_tool" com.keybridge.admin
     sign_code "$plugin" com.keybridge.authplugin
 fi
 
@@ -127,6 +139,10 @@ if ((!dry_run)); then
         fail '暂存的 Agent 图标缺失或与源文件不符'
     [[ $(/usr/bin/plutil -extract CFBundleIconFile raw -expect string -- "$agent/Contents/Info.plist") == AppIcon ]] ||
         fail 'Agent 的 CFBundleIconFile 未指向 AppIcon'
+    for bundle in "$agent" "$plugin"; do
+        /usr/bin/cmp -s "$root/Branding/KeyBridgeLogo.png" "$bundle/Contents/Resources/KeyBridgeLogo.png" ||
+            fail "暂存的品牌 logo 缺失或与 Branding/KeyBridgeLogo.png 不符：${bundle##*/}"
+    done
     version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -n -- "$agent/Contents/Info.plist")
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '无效的包版本'
 fi

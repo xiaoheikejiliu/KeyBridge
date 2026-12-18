@@ -43,8 +43,9 @@ final class FileVaultVerifierTests: XCTestCase {
             return true
         }
 
-        func check(uid: uid_t = 0, authorized: Bool = true, trusted: Bool = true, expectedGUID: UUID? = id) -> FileVaultStatus {
-            SystemFileVaultVerifier(runner: self, guid: { _ in id },
+        func check(uid: uid_t = 0, authorized: Bool = true, trusted: Bool = true, expectedGUID: UUID? = id,
+                   fullName: String? = nil) -> FileVaultStatus {
+            SystemFileVaultVerifier(runner: self, guid: { _ in id }, fullName: { _ in fullName },
                                     gate: { TokenWriteGate(uid: uid, authorized: authorized, trustedDaemon: trusted) },
                                     refresher: self).verifyAndPlan(username: "alice", expectedGUID: expectedGUID)
         }
@@ -69,6 +70,26 @@ final class FileVaultVerifierTests: XCTestCase {
         XCTAssertEqual(on.check(expectedGUID: nil), .identityUnknown)
         XCTAssertEqual(on.check(expectedGUID: UUID()), .identityUnknown)
         XCTAssertTrue(on.writes.withLock { $0.isEmpty })
+    }
+
+    /// 虚拟机实测（2026-12-17，FileVault 开启后漂移登录）：sysadminctl 按全名报告，只认短名会把每次同步判成失败。
+    func testSecureTokenReportedByFullNameIsAccepted() {
+        let named = Fixture(token: "2026-12-17 07:37:45.601 sysadminctl[1353:15560] Secure token is ENABLED for user Alice Lab\n")
+        XCTAssertEqual(named.check(fullName: "Alice Lab"), .membershipVerified)
+        XCTAssertEqual(named.check(fullName: nil), .tokenUnknown)
+        XCTAssertEqual(named.check(fullName: "Bob Lab"), .tokenUnknown)
+        XCTAssertTrue(named.writes.withLock { $0.isEmpty })
+    }
+
+    /// 同一次实测：刚开启 FileVault 时加密还在进行，状态多一行进度，仍应按开启核对。
+    func testEncryptionInProgressStillCountsAsOn() {
+        XCTAssertEqual(Fixture(status: "FileVault is On.\nEncryption in progress: Percent completed = 25\n").check(),
+                       .membershipVerified)
+        for status in ["FileVault is On.\nEncryption in progress: Percent completed = many",
+                       "FileVault is On.\nEncryption in progress: Percent completed = 25\nextra line",
+                       "FileVault is Off.\nDecryption in progress: Percent completed = 40"] {
+            XCTAssertEqual(Fixture(status: status).check(), .statusUnknown, status)
+        }
     }
 
     func testUnknownDoesNotAuthorizeRefresh() {

@@ -57,7 +57,35 @@ private struct AgentMenu: View {
 }
 
 private extension AgentIcon {
+    /// 菜单栏用品牌 logo；即将到期、已过期在右下角加橙色、红色圆点，状态未知时调淡。
+    /// 资源缺失时退回系统符号，菜单栏不会空着。
     var image: NSImage {
+        guard let logo = NSImage(named: "KeyBridgeLogo"), logo.size.height > 0 else { return symbolImage }
+        let badge: NSColor? = switch self {
+        case .normal, .unknown: nil
+        case .warning: .systemOrange
+        case .expired: .systemRed
+        }
+        let height: CGFloat = 18
+        let width = (height * logo.size.width / logo.size.height).rounded()
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+            logo.draw(in: NSRect(x: 0, y: 0, width: width, height: height), from: .zero,
+                      operation: .sourceOver, fraction: self == .unknown ? 0.45 : 1)
+            if let badge {
+                let dot = NSRect(x: width - 8, y: 0, width: 8, height: 8)
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: dot.insetBy(dx: -1, dy: -1)).fill()
+                badge.setFill()
+                NSBezierPath(ovalIn: dot).fill()
+            }
+            return true
+        }
+        image.isTemplate = false
+        image.accessibilityDescription = "KeyBridge"
+        return image
+    }
+
+    private var symbolImage: NSImage {
         let symbol: String
         let color: NSColor
         switch self {
@@ -133,6 +161,8 @@ extension AgentPasswordResult {
         case .manualSyncDisabled: "策略已禁用手动同步"
         case .authenticationFailed: "域认证未通过，请检查凭据和网络"
         case .changeFailed: "域改密未成功，未执行本地同步"
+        case .incorrectOldPassword: "当前密码不正确，域密码未修改"
+        case .newPasswordRejected: "域未接受新密码：请检查长度、复杂度、是否最近用过，并确认当前密码无误。域密码未修改"
         case .confirmedOldPassword: "旧域密码仍有效，未执行本地同步"
         case .indeterminate: "域改密结果未知，未同步。请先核实域密码，勿重复改密"
         case .localSyncUnconfirmed(true): "域密码已更新，本地同步未确认，未更新钥匙串"

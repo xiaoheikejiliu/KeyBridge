@@ -15,7 +15,8 @@ extension AgentState {
         case .keychainNotUpdated: (outcome, code) = (.degraded, .keychainNotUpdated)
         case .synced(false), .localSyncUnconfirmed, .indeterminate: (outcome, code) = (.degraded, .syncFailed)
         case .cancelled, .invalidInput, .manualSyncDisabled: (outcome, code) = (.blocked, .policyRejected)
-        case .authenticationFailed: (outcome, code) = (.failure, .authenticationFailed)
+        case .authenticationFailed, .incorrectOldPassword: (outcome, code) = (.failure, .authenticationFailed)
+        case .newPasswordRejected: (outcome, code) = (.blocked, .policyRejected)
         case .unavailable, .changeFailed, .confirmedOldPassword: (outcome, code) = (.failure, .syncFailed)
         }
         // 目录的异常远期值不应阻止其他设备指标上报。

@@ -69,7 +69,19 @@ private actor Session: KerberosClient, LDAPClient, AgentDaemonService, LoginKeyc
 
     func update(_ attributes: ADPasswordAttributes?) { record = attributes }
     func rejectLogin() { reject = true }
-    func dispatch(_ reminder: ExpiryReminder) async { reminders.append(reminder) }
+    private var refuseNotifications = 0
+    private(set) var refused: [ExpiryReminder] = []
+    /// 模拟用户还没允许通知：系统拒收，提醒没送达。
+    func refuseNextNotification() { refuseNotifications += 1 }
+    func dispatch(_ reminder: ExpiryReminder) async -> Bool {
+        if refuseNotifications > 0 {
+            refuseNotifications -= 1
+            refused.append(reminder)
+            return false
+        }
+        reminders.append(reminder)
+        return true
+    }
     func fetchPasswordAttributes(for username: String) async throws -> ADPasswordAttributes {
         accounts.append(username)
         guard let record else { throw LDAPClientError.timedOut }
@@ -290,6 +302,26 @@ final class AgentViewModelTests: XCTestCase {
         vm.refresh()
         try await eventually { await session.accounts.count == 2 && vm.state.ticket != nil }
         XCTAssertEqual(queries.withLock { $0 }, [5, 1.5])
+        let reminders = await session.reminders
+        XCTAssertEqual(reminders, [.threshold(days: 7)])
+    }
+
+    func testReminderTheSystemRefusedIsOfferedAgainOnNextCheck() async throws {
+        let clock = SessionClock(), session = Session(clock: clock), policy = Policy()
+        policy.days = [7, 3]
+        // 首次提醒时用户还没允许通知（实验室实测：系统弹权限请求，提醒本身被拒收）。
+        await session.refuseNextNotification()
+        let (vm, _) = model(session, clock, policy)
+        defer { vm.stop() }
+        try await eventually { await session.refused == [.threshold(days: 7)] && vm.state.ticket != nil }
+        let none = await session.reminders
+        XCTAssertEqual(none, [])
+        // 允许通知后点「立即刷新」，同一级提醒要重新发出，不能等到重启 Agent。
+        vm.refresh()
+        try await eventually { await session.reminders == [.threshold(days: 7)] }
+        // 送达以后照旧去重。
+        vm.refresh()
+        try await eventually { await session.accounts.count == 3 && vm.state.ticket != nil }
         let reminders = await session.reminders
         XCTAssertEqual(reminders, [.threshold(days: 7)])
     }

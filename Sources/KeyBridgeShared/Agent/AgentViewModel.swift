@@ -220,7 +220,9 @@ public final class AgentViewModel: ObservableObject {
             for await update in expiry.updates() {
                 guard !Task.isCancelled, let self else { return }
                 state.passwordStatus = update.status
-                if let reminder = update.reminder { await notifications.dispatch(reminder) }
+                if let reminder = update.reminder, !(await notifications.dispatch(reminder)) {
+                    await expiry.deliveryFailed(reminder)
+                }
             }
         }
     }

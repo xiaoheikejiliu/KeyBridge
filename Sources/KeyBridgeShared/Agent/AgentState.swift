@@ -1,7 +1,8 @@
 import Foundation
 
 public protocol NotificationDispatcher: Sendable {
-    func dispatch(_ reminder: ExpiryReminder) async
+    /// 返回提醒是否交给了系统通知中心；未获通知授权等情况返回 false，调用方会在下次检查时重发。
+    func dispatch(_ reminder: ExpiryReminder) async -> Bool
 }
 
 public enum AgentAction: Sendable, CaseIterable { case login, changePassword, manualSync }

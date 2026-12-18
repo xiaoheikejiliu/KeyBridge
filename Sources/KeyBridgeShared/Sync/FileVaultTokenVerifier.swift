@@ -75,21 +75,43 @@ struct TokenWriteGate: Sendable {
 public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
     private let runner: any FileVaultReading
     private let guid: @Sendable (String) -> UUID?
+    private let fullName: @Sendable (String) -> String?
     private let gate: @Sendable () -> TokenWriteGate
     private let refresher: (any PrivilegedTokenRefresher)?
 
     /// 默认只读。仅签名守护进程在 root 且显式启用写操作时可取得授权。
     public init(refresher: (any PrivilegedTokenRefresher)? = nil) {
         self.init(runner: FileVaultCommandRunner(), guid: { try? SyncAccount.lookup($0)?.guid },
+                  fullName: { (try? SyncAccount.lookup($0))?.fullName },
                   gate: TokenWriteGate.current, refresher: refresher)
     }
 
     init(runner: any FileVaultReading, guid: @escaping @Sendable (String) -> UUID?,
+         fullName: @escaping @Sendable (String) -> String? = { _ in nil },
          gate: @escaping @Sendable () -> TokenWriteGate, refresher: (any PrivilegedTokenRefresher)?) {
         self.runner = runner
         self.guid = guid
+        self.fullName = fullName
         self.gate = gate
         self.refresher = refresher
+    }
+
+    /// `fdesetup status` 首行是开关状态。刚开启 FileVault、加密还没做完时多一行进度
+    /// （没有硬件加密的机器和虚拟机上会持续很久），这种情况仍算开启；解密中、延后启用等其他附加行一律按未知处理。
+    static func fileVaultOn(_ output: String?) -> Bool? {
+        guard let output else { return nil }
+        let lines = output.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        switch lines.first {
+        case "FileVault is Off.": return lines.count == 1 ? false : nil
+        case "FileVault is On.":
+            if lines.count == 1 { return true }
+            let progress = "Encryption in progress: Percent completed = "
+            guard lines.count == 2, lines[1].hasPrefix(progress),
+                  let percent = Int(lines[1].dropFirst(progress.count)), (0...100).contains(percent) else { return nil }
+            return true
+        default: return nil
+        }
     }
 
     public func verifyAndPlan(username: String) -> FileVaultStatus {
@@ -99,10 +121,10 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
 
     func verifyAndPlan(username: String, expectedGUID: UUID?) -> FileVaultStatus {
         do { try LocalAccountPolicy.validate(username: username) } catch { return .identityUnknown }
-        switch runner.read(.status)?.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "FileVault is Off.": return .disabled
-        case "FileVault is On.": break
-        default: return .statusUnknown
+        switch Self.fileVaultOn(runner.read(.status)) {
+        case false: return .disabled
+        case true: break
+        case nil: return .statusUnknown
         }
         guard let id = expectedGUID, guid(username) == id else { return .identityUnknown }
         guard let token = tokenEnabled(username) else { return .tokenUnknown }
@@ -121,16 +143,20 @@ public struct SystemFileVaultVerifier: FileVaultTokenVerifier {
         return .refreshedAndVerified
     }
 
-    private func tokenEnabled(_ username: String) -> Bool? {
+    func tokenEnabled(_ username: String) -> Bool? {
         guard let text = runner.read(.token(username)) else { return nil }
         let lines = text.split(whereSeparator: \.isNewline)
         guard lines.count == 1, let start = lines[0].range(of: "Secure token is ") else { return nil }
         let prefix = lines[0][..<start.lowerBound].trimmingCharacters(in: .whitespaces)
         guard prefix.isEmpty || (prefix.contains("sysadminctl[") && prefix.hasSuffix("]")) else { return nil }
         let suffix = lines[0][start.upperBound...].trimmingCharacters(in: .whitespaces)
+        // sysadminctl 按全名报告（「for user Alice Lab」），全名为空时才是短名；两者都只认本账号自己的。
+        let labels = [username, fullName(username)].compactMap { $0 }
         for state in ["ENABLED", "DISABLED"] {
-            let expected = "\(state) for user \(username)"
-            if suffix == expected || suffix == expected + "." { return state == "ENABLED" }
+            for label in labels {
+                let expected = "\(state) for user \(label)"
+                if suffix == expected || suffix == expected + "." { return state == "ENABLED" }
+            }
         }
         return nil
     }
