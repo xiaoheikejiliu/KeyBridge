@@ -167,6 +167,7 @@ import os
         let directory = try KeychainDirectory.openHome(account.home, owner: account.uid)
         let parent = account.home + "/Library/Keychains"
         guard directory.matches(parent), let original = directory.file(KeychainDirectory.login) else { throw .unsafePath }
+        let localItems = KeychainDirectory.localItemsName()
         try becomeUser(name: request.username, uid: account.uid, gid: account.gid, home: account.home)
         switch request.action {
         case .reencrypt:
@@ -175,7 +176,7 @@ import os
                                                      oldPassword: old, newPassword: request.newPassword)
         case .archive:
             try LoginKeychainAdapter.archiveAndRebuildOpened(directory: directory, parent: parent, original: original,
-                                                             newPassword: request.newPassword)
+                                                             newPassword: request.newPassword, localItems: localItems)
         }
     }
 

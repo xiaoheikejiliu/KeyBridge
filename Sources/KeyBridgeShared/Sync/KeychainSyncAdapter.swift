@@ -43,7 +43,8 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         defer { newPassword.wipe() }
         guard newPassword.validSyncInput else { throw .invalidInput }
         let (directory, parent, original) = try login(username)
-        try Self.archiveAndRebuildOpened(directory: directory, parent: parent, original: original, newPassword: newPassword)
+        try Self.archiveAndRebuildOpened(directory: directory, parent: parent, original: original, newPassword: newPassword,
+                                         localItems: KeychainDirectory.localItemsName())
     }
 
     static func reencryptOpened(directory: KeychainDirectory, parent: String, original: stat,
@@ -71,22 +72,42 @@ public struct LoginKeychainAdapter: KeychainSyncAdapter {
         guard status == errSecSuccess else { throw .changeFailed }
     }
 
+    /// 没有旧密码时，本机钥匙串目录（localItems，见 `KeychainDirectory.localItemsName`）也一并改名归档：
+    /// 里面的 user.kb 只能用旧密码改，不归档的话登录钥匙串换了，数据保护钥匙包仍是旧密码，
+    /// 本机钥匙串里的项目都打不开（2026-12-18 虚拟机实测）。下次登录时系统用当时的登录密码新建。
     static func archiveAndRebuildOpened(directory: KeychainDirectory, parent: String, original: stat,
-                                                    newPassword: SecureBuffer,
+                                                    newPassword: SecureBuffer, localItems: String?,
                                                     beforeCommit: @Sendable () -> Bool = { true }) throws(KeychainSyncError) {
         let name = KeychainDirectory.login
         let path = parent + "/" + name
         guard beforeCommit() else { throw .unavailable }
-        try Self.archive(path: name, moveExclusive: { directory.move($0, $1, original: original) }) {
-            guard directory.matches(parent), beforeCommit() else { return false }
-            var keychain: SecKeychain?
-            let status = newPassword.withUnsafeBytes { bytes in
-                SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+        let movedLocalItems = try Self.archiveLocalItems(localItems, in: directory)
+        do {
+            try Self.archive(path: name, moveExclusive: { directory.move($0, $1, original: original) }) {
+                guard directory.matches(parent), beforeCommit() else { return false }
+                var keychain: SecKeychain?
+                let status = newPassword.withUnsafeBytes { bytes in
+                    SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+                }
+                guard status == errSecSuccess, keychain != nil, directory.matches(parent),
+                      let replacement = directory.file(name) else { return false }
+                return !KeychainDirectory.same(original, replacement)
             }
-            guard status == errSecSuccess, keychain != nil, directory.matches(parent),
-                  let replacement = directory.file(name) else { return false }
-            return !KeychainDirectory.same(original, replacement)
+        } catch {
+            // 登录钥匙串原样放回了，本机钥匙串目录也放回去，保持一致。
+            if error == .archiveFailed || error == .rebuildFailedOriginalRestored, let moved = movedLocalItems {
+                _ = directory.moveSubdirectory(moved.archived, moved.name, original: moved.info)
+            }
+            throw error
         }
+    }
+
+    static func archiveLocalItems(_ name: String?, in directory: KeychainDirectory)
+        throws(KeychainSyncError) -> (name: String, archived: String, info: stat)? {
+        guard let name, let info = directory.subdirectory(name) else { return nil }
+        let archived = name + ".archived-" + UUID().uuidString
+        guard directory.moveSubdirectory(name, archived, original: info) else { throw .archiveFailed }
+        return (name, archived, info)
     }
 
     // 同目录独占改名，不覆盖已有备份。若创建留下了文件，也绝不删除或覆盖它。

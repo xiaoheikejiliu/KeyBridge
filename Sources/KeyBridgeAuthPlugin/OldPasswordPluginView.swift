@@ -103,12 +103,21 @@ final class OldPasswordPluginView: SFAuthorizationPluginView, @unchecked Sendabl
             if allowArchive {
                 let check = NSButton(checkboxWithTitle: Self.archiveTitle,
                                      target: self, action: #selector(toggleArchive))
+                check.frame = NSRect(x: 0, y: 4, width: width, height: 22)
                 if host == .loginWindow {
                     check.attributedTitle = Self.loginWindowText(Self.archiveTitle, font: check.font)
-                    // 登录窗口把视图画在壁纸上，浅色外观的复选框方框几乎看不见（虚拟机实测）。
+                    // 登录窗口把视图直接画在壁纸上，未勾选的方框在浅色或花哨的壁纸上几乎看不见（虚拟机实测两轮）：
+                    // 用深色外观，并在整行下面垫一块半透明深色底。
                     check.appearance = NSAppearance(named: .darkAqua)
+                    let backing = NSView(frame: NSRect(x: 0, y: 1, width: width, height: 28))
+                    backing.wantsLayer = true
+                    backing.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
+                    backing.layer?.cornerRadius = 6
+                    backing.autoresizingMask = [.width]
+                    backing.setAccessibilityElement(false)
+                    root.addSubview(backing)
+                    check.frame = NSRect(x: 6, y: 4, width: width - 12, height: 22)
                 }
-                check.frame = NSRect(x: 0, y: 4, width: width, height: 22)
                 check.autoresizingMask = [.width]
                 root.addSubview(check)
                 self.archiveCheckbox = check
